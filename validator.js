@@ -245,7 +245,8 @@ function templateBlocks(text, options) {
   const stack = [];
   const blocks = [];
   const diagnostics = [];
-  const tagPattern = /<(\/?)#([A-Za-z_][A-Za-z0-9_-]*)|<(\/?)@([A-Za-z_][A-Za-z0-9_.-]*)/g;
+  // </@> closes the innermost macro call.
+  const tagPattern = /<(\/?)#([A-Za-z_][A-Za-z0-9_-]*)|<(\/?)@([A-Za-z_][A-Za-z0-9_.-]*)|<\/@(?=\s*>)/g;
   const tagEnd = repeatedScan(source, findTagEnd, TAG_SCAN);
   let match;
 
@@ -259,8 +260,8 @@ function templateBlocks(text, options) {
     if (end < 0) continue;
 
     const isDirective = match[2] !== undefined;
-    const closing = isDirective ? match[1] === '/' : match[3] === '/';
-    const name = isDirective ? match[2].toLowerCase() : match[4];
+    const closing = isDirective ? match[1] === '/' : match[3] === '/' || match[4] === undefined;
+    const name = isDirective ? match[2].toLowerCase() : match[4] || '';
     const body = source.slice(tagPattern.lastIndex, end);
     const selfClosing = !closing && /\/\s*$/.test(body);
     const directive = isDirective ? findDirective(name) : undefined;
@@ -299,7 +300,9 @@ function templateBlocks(text, options) {
 
     if (closing) {
       closeOptionalBlocks(name);
-      const expectedIndex = stack.map((entry) => entry.name).lastIndexOf(name);
+      const expectedIndex = name || isDirective
+        ? stack.map((entry) => entry.name).lastIndexOf(name)
+        : stack.map((entry) => entry.kind).lastIndexOf('macro');
       if (expectedIndex < 0) {
         const message = stack.length > 0
           ? `Closing tag ${tagLabel(tag, true)} does not match the open ${tagLabel(stack[stack.length - 1])} block.`
@@ -314,7 +317,7 @@ function templateBlocks(text, options) {
         stack.splice(expectedIndex, 1);
       } else {
         const open = stack.pop();
-        blocks.push({ name, kind: tag.kind, open, close: tag, branches: open.branches });
+        blocks.push({ name: open.name, kind: tag.kind, open, close: tag, branches: open.branches });
       }
     } else {
       const parents = isDirective ? BRANCH_PARENTS[name] : undefined;

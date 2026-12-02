@@ -4,7 +4,7 @@ const { INTERPOLATION_SCAN, TAG_SCAN, repeatedScan, stringInterpolations } = req
 const KEYWORDS = new Set(['as', 'in', 'using', 'true', 'false', 'gt', 'gte', 'lt', 'lte']);
 
 // Directives whose parameters are expressions; the others take settings such as parse=false.
-const EXPRESSION_DIRECTIVES = new Set(['if', 'elseif', 'list', 'items', 'return', 'switch', 'case', 'assign', 'local', 'global']);
+const EXPRESSION_DIRECTIVES = new Set(['if', 'elseif', 'list', 'items', 'return', 'switch', 'case', 'assign', 'local', 'global', 'nested']);
 
 function findInterpolationEnd(text, start) {
   let quote = null;
@@ -123,6 +123,33 @@ function semanticTokens(source, options = {}) {
   const namespaces = new Set(options.namespaces || []);
   const topLevelLocals = new Set();
   const tokens = [];
+  // <@macro ; a, b> declares loop variables for its nested content, up to </@macro> or </@>.
+  const loops = [];
+  const openCalls = [];
+  for (const region of regions) {
+    if (region.kind !== '@') continue;
+    if (region.closing) {
+      let index = openCalls.length - 1;
+      if (region.name) while (index >= 0 && openCalls[index].name !== region.name) index -= 1;
+      if (index >= 0) loops.push({ ...openCalls.splice(index)[0], end: region.tagStart });
+      continue;
+    }
+    const parameters = source.slice(region.start, region.end);
+    const semicolon = parameters.indexOf(';');
+    const names = semicolon < 0 ? undefined
+      : /^\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(\/?)\s*$/.exec(parameters.slice(semicolon + 1));
+    const loop = {
+      name: region.name,
+      start: region.start + semicolon + 1,
+      end: region.end,
+      names: new Set(names ? names[1].split(',').map((name) => name.trim()) : [])
+    };
+    if (names && names[2]) loops.push(loop);
+    else if (!/\/\s*$/.test(parameters)) openCalls.push(loop);
+  }
+  for (const loop of openCalls) loops.push({ ...loop, end: source.length });
+  const inLoop = (offset, name) => loops.some((loop) => offset >= loop.start && offset < loop.end && loop.names.has(name));
+
   for (const region of regions) {
     if (region.kind !== '#') continue;
     const scope = openScopes[openScopes.length - 1];
@@ -180,14 +207,11 @@ function semanticTokens(source, options = {}) {
       .sort((left, right) => right.start - left.start)[0];
     const checked = options.reportUnknown
       && (region.kind === undefined || region.kind === '@' || EXPRESSION_DIRECTIVES.has(region.name));
-    // <@macro ; a, b> declares loop variables after the semicolon.
-    const semicolon = region.kind === '@' ? source.slice(region.start, region.end).indexOf(';') : -1;
-    const isKnown = (name) => (scope && scope.parameters.has(name))
+    const isKnown = (name, offset) => (scope && scope.parameters.has(name))
       || (scope ? scope.locals.has(name) : topLevelLocals.has(name))
-      || assigned.has(name) || namespaces.has(name);
+      || inLoop(offset, name) || assigned.has(name) || namespaces.has(name);
     const unknown = (token, name) => {
       if (!checked || /_(?:index|has_next|count)$/.test(name)) return;
-      if (semicolon >= 0 && token.offset > region.start + semicolon) return;
       tokens.push({ ...token, type: 'unknown', local: false });
     };
     for (const { name, offset, member, parent, call, assigned: isArgument } of identifiers(source, region.start, region.end)) {
@@ -199,9 +223,11 @@ function semanticTokens(source, options = {}) {
         }
       } else if (call) {
         if (functions.has(name)) tokens.push({ ...token, type: 'function', local: false });
-        else if (!isKnown(name)) unknown(token, name);
+        else if (!isKnown(name, offset)) unknown(token, name);
       } else if (region.kind === '@' && isArgument) {
         tokens.push({ ...token, type: 'parameter', local: false });
+      } else if (inLoop(offset, name)) {
+        tokens.push({ ...token, type: 'variable', local: true });
       } else if (scope && scope.parameters.has(name)) {
         tokens.push({ ...token, type: 'variable', local: true });
       } else if (scope ? scope.locals.has(name) : topLevelLocals.has(name)) {

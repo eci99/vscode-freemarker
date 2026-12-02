@@ -326,10 +326,16 @@ function literalType(expression) {
   return undefined;
 }
 
+// A loop variable is declared by <#list>, <#items>, or after the semicolon of <@macro ; name>,
+// and only exists inside that block.
+function isLoopVariable(symbol) {
+  return /^[<[](?:#(?:list|items)\b|@)/.test(symbol.declaration || '');
+}
+
 // The type of a declared variable, as far as its declaration shows it.
 function symbolType(symbol) {
   const declaration = symbol.declaration || '';
-  if (/^[<[]#(?:list|items)\b/.test(declaration)) return 'loop variable';
+  if (isLoopVariable(symbol)) return 'loop variable';
   if (typeof symbol.value !== 'string') return undefined;
   if (/^[<[]#assign\s+[A-Za-z_][A-Za-z0-9_]*\s*[>\]]/.test(declaration) && !symbol.name.includes('.')) return 'string';
   return literalType(symbol.value);
@@ -349,6 +355,31 @@ function loopVariables(source, keyword, nextTagEnd) {
     const end = name.index + name[0].length;
     found.push(Object.assign([source.slice(match.index, end), name[1]], { index: match.index }));
     opening.lastIndex = end;
+  }
+  return found;
+}
+
+// The loop variables of <@macro ; a, b>, as matches of the names in the tags.
+function nestedLoopVariables(source, tagEnds) {
+  const found = [];
+  const callPattern = /<@[A-Za-z_][A-Za-z0-9_.-]*/g;
+  let match;
+  while ((match = callPattern.exec(source)) !== null) {
+    const tagEnd = tagEnds(callPattern.lastIndex);
+    if (tagEnd < 0) continue;
+    const parameters = source.slice(callPattern.lastIndex, tagEnd);
+    const semicolon = parameters.indexOf(';');
+    const names = semicolon < 0 ? undefined
+      : /^(\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\/?\s*$/.exec(parameters.slice(semicolon + 1));
+    if (names) {
+      const name = /[A-Za-z_][A-Za-z0-9_]*/g;
+      let nameMatch;
+      while ((nameMatch = name.exec(names[1])) !== null) {
+        const end = callPattern.lastIndex + semicolon + 1 + nameMatch.index + nameMatch[0].length;
+        found.push(Object.assign([source.slice(match.index, end), nameMatch[0]], { index: match.index }));
+      }
+    }
+    callPattern.lastIndex = tagEnd + 1;
   }
   return found;
 }
@@ -398,7 +429,8 @@ function parseTemplate(text, options) {
   const variableMatches = [
     [...source.matchAll(/<#(?:assign|local|global)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*\/%]?=|\+\+|--|>)/g)],
     loopVariables(source, 'list', nextTagEnd),
-    loopVariables(source, 'items', nextTagEnd)
+    loopVariables(source, 'items', nextTagEnd),
+    nestedLoopVariables(source, tagEnds)
   ];
   for (const matches of variableMatches) {
     for (match of matches) {
@@ -516,4 +548,4 @@ function parseTemplate(text, options) {
   };
 }
 
-module.exports = { expressionTest, findTagEnd, literalType, parseTemplate, splitParameters, symbolType };
+module.exports = { expressionTest, findTagEnd, isLoopVariable, literalType, parseTemplate, splitParameters, symbolType };

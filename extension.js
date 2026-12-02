@@ -15,7 +15,7 @@ const { enclosingRanges, selectionRanges } = require('./selection-ranges');
 const { EXPRESSION_DIRECTIVES, expressionRegions, identifiers, semanticTokens } = require('./semantic-tokens');
 const { commentRanges, displayText, isRawStringStart, normalizeTemplate, toSquareBracketTags } = require('./syntax');
 const { analyzeExtraction, checkExpression, checkSelection } = require('./extract-macro');
-const { expressionTest, findTagEnd, literalType, parseTemplate, symbolType } = require('./template-index');
+const { expressionTest, findTagEnd, isLoopVariable, literalType, parseTemplate, symbolType } = require('./template-index');
 const { htmlTags, templateBlocks, validateTemplate } = require('./validator');
 const { wrapWithAbbreviation } = require('./wrap');
 const { stageMovedTemplates } = require('./git-move');
@@ -672,17 +672,17 @@ class TemplateWorkspaceIndex {
     const parsed = templateBlocks(record.source, { tagSyntax: 'angleBracket' });
     // A block that is not closed yet reaches to the end of the template.
     const unclosed = parsed.unclosed.map((open) => ({ name: open.name, kind: open.kind, open, close: { offset: Infinity } }));
+    // Directives, and macro calls whose loop variables are declared after a semicolon.
     const enclosing = [...parsed.blocks, ...unclosed].filter((block) =>
-      block.kind === 'directive' && offset > block.open.offset + block.open.length && offset <= block.close.offset);
+      offset > block.open.offset + block.open.length && offset <= block.close.offset);
     const inOpenTag = (block, symbol) =>
       symbol.offset > block.open.offset && symbol.offset < block.open.offset + block.open.length;
-    const loopPattern = /^[<[]#(?:list|items)\b/;
     const seenAliases = new Set();
     const scoped = declarations
       .filter(({ symbol, record: source }) =>
         // Keys of a hash are offered after its name and a dot.
         !(symbol.kind === 'variable' && symbol.name.includes('.'))
-        && (!loopPattern.test(symbol.declaration || '')
+        && (!isLoopVariable(symbol)
           || (source === record && enclosing.some((block) => inOpenTag(block, symbol)))))
       .filter(({ symbol, origin }) => {
         if (symbol.kind !== 'namespace') return true;
@@ -693,7 +693,8 @@ class TemplateWorkspaceIndex {
         return true;
       });
 
-    const callable = enclosing.filter((block) => block.name === 'macro' || block.name === 'function').pop();
+    const callable = enclosing.filter((block) =>
+      block.kind === 'directive' && (block.name === 'macro' || block.name === 'function')).pop();
     if (!callable) return scoped;
     const owner = record.symbols.find((symbol) =>
       (symbol.kind === 'macro' || symbol.kind === 'function') && inOpenTag(callable, symbol));
@@ -705,7 +706,7 @@ class TemplateWorkspaceIndex {
     const locals = record.symbols
       .filter((symbol) => symbol.topLevel === false && symbol.kind === 'variable'
         && symbol.offset > callable.open.offset && symbol.offset < offset
-        && (!loopPattern.test(symbol.declaration || '') || enclosing.some((block) => inOpenTag(block, symbol))))
+        && (!isLoopVariable(symbol) || enclosing.some((block) => inOpenTag(block, symbol))))
       .map((symbol) => ({ symbol, record }));
     return [...scoped, ...parameters, ...locals];
   }
@@ -722,12 +723,12 @@ class TemplateWorkspaceIndex {
     const enclosing = blocks.filter(encloses);
     for (const symbol of record.symbols) {
       if (symbol.kind !== 'variable') continue;
-      if (/^[<[]#(?:list|items)\b/.test(symbol.declaration || '')) {
+      if (isLoopVariable(symbol)) {
         if (enclosing.some((block) => symbol.offset > block.open.offset && symbol.offset < block.open.offset + block.open.length)) {
           names.add(symbol.name);
         }
       } else if (symbol.topLevel === false && symbol.offset < start && enclosing.some((block) =>
-        (block.name === 'macro' || block.name === 'function')
+        block.kind === 'directive' && (block.name === 'macro' || block.name === 'function')
         && symbol.offset > block.open.offset && symbol.offset < block.close.offset)) {
         names.add(symbol.name);
       }
@@ -1343,7 +1344,7 @@ class TemplateWorkspaceIndex {
       for (const symbol of record.symbols) {
         if (symbol.topLevel === false
           || symbol.name.includes('.')
-          || /^[<[]#(?:list|items)\b/.test(symbol.declaration || '')
+          || isLoopVariable(symbol)
           || !matchesQuery(symbol.name)) continue;
         const kind = symbol.kind === 'macro'
           ? vscode.SymbolKind.Method
@@ -1693,7 +1694,7 @@ class TemplateWorkspaceIndex {
     const declarations = record.symbols
       .filter((symbol) => symbol.topLevel !== false
         && !symbol.name.includes('.')
-        && !/^[<[]#(?:list|items)\b/.test(symbol.declaration || ''))
+        && !isLoopVariable(symbol))
       .map((symbol) => {
         const declarationStart = symbol.declaration
           ? record.display.lastIndexOf(symbol.declaration, symbol.offset)
@@ -1923,7 +1924,10 @@ class TemplateWorkspaceIndex {
       if (offset < match.index || offset > match.index + match[0].length) continue;
       const before = record.source.slice(Math.max(0, match.index - 2), match.index);
       const after = record.source.slice(match.index + match[0].length);
-      let declaration = included.find(({ symbol }) => symbol.name === match[0]);
+      // A loop variable of the loop around the cursor comes before others of the same name.
+      let declaration = this.scopeDeclarations(record, offset, included)
+        .find(({ symbol }) => symbol.name === match[0] && isLoopVariable(symbol))
+        || included.find(({ symbol }) => symbol.name === match[0]);
       // In farbe.rot the cursor on farbe selects the variable.
       const firstSegment = match[0].split('.')[0];
       if (match[0].includes('.') && offset <= match.index + firstSegment.length) {
@@ -2131,7 +2135,60 @@ class TemplateWorkspaceIndex {
     return false;
   }
 
-  async references(document, position) {
+  // The arguments of the <#nested> tags of the called macro that give a loop variable of
+  // <@macro ; a, b> its value: the first argument for a, the second for b.
+  nestedArguments(record, symbol) {
+    const call = /^<@([A-Za-z_][A-Za-z0-9_.-]*)([\s\S]*?);([^;]*)$/.exec(symbol.declaration || '');
+    if (!call) return [];
+    const position = call[3].replace(/\/?>$/, '').split(',').map((name) => name.trim()).indexOf(symbol.name);
+    if (position < 0) return [];
+    const segments = call[1].split('.');
+    const macro = segments.length > 1
+      ? this.resolveNamespaceMember(record, segments, true)
+      : this.includedSymbols(record).find(({ symbol: candidate }) => candidate.kind === 'macro' && candidate.name === call[1]);
+    if (!macro || macro.symbol.kind !== 'macro') return [];
+    const source = macro.record.source;
+    const block = templateBlocks(source, { tagSyntax: 'angleBracket' }).blocks.find((candidate) =>
+      candidate.kind === 'directive' && candidate.name === 'macro'
+      && macro.symbol.offset > candidate.open.offset && macro.symbol.offset < candidate.open.offset + candidate.open.length);
+    if (!block) return [];
+    const found = [];
+    const nestedPattern = /<#nested\b/g;
+    nestedPattern.lastIndex = block.open.offset + block.open.length;
+    let match;
+    while ((match = nestedPattern.exec(source)) !== null && match.index < block.close.offset) {
+      const end = findTagEnd(source, nestedPattern.lastIndex);
+      if (end < 0) break;
+      // The arguments are separated by commas outside of strings and brackets.
+      const argumentsEnd = /\/\s*$/.test(source.slice(nestedPattern.lastIndex, end))
+        ? source.lastIndexOf('/', end) : end;
+      const separators = [nestedPattern.lastIndex - 1];
+      let quote = null;
+      let nesting = 0;
+      for (let index = nestedPattern.lastIndex; index < argumentsEnd; index += 1) {
+        const character = source[index];
+        if (quote) {
+          if (character === '\\') index += 1;
+          else if (character === quote) quote = null;
+        } else if (character === '"' || character === "'") quote = character;
+        else if ('([{'.includes(character)) nesting += 1;
+        else if (')]}'.includes(character)) nesting = Math.max(0, nesting - 1);
+        else if (character === ',' && nesting === 0) separators.push(index);
+      }
+      separators.push(argumentsEnd);
+      if (position + 1 < separators.length) {
+        const text = source.slice(separators[position] + 1, separators[position + 1]);
+        const offset = separators[position] + 1 + (text.length - text.trimStart().length);
+        if (text.trim()) found.push({ record: macro.record, offset, length: text.trim().length });
+      }
+      nestedPattern.lastIndex = end + 1;
+    }
+    return found;
+  }
+
+  // With `options.nested`, a loop variable of <@macro ; a, b> also leads to the arguments of
+  // <#nested> that give it its value; these are no references to rename.
+  async references(document, position, options = {}) {
     await this.ready;
     const parameter = this.parameterAt(this.currentRecord(document), document.offsetAt(position));
     if (parameter) {
@@ -2146,6 +2203,10 @@ class TemplateWorkspaceIndex {
 
     const targetKey = this.key(target.record.uri);
     const targetOffset = target.symbol.offset;
+    const loopBlock = isLoopVariable(target.symbol)
+      ? templateBlocks(target.record.source, { tagSyntax: 'angleBracket' }).blocks.find((block) =>
+        targetOffset > block.open.offset && targetOffset < block.open.offset + block.open.length)
+      : undefined;
     const results = [];
     const seen = new Set();
     const addLocation = async (record, offset, length) => {
@@ -2177,9 +2238,12 @@ class TemplateWorkspaceIndex {
       }
 
       if (!this.includesRecord(record, targetKey)) continue;
+      // A loop variable exists only in its block, after its declaration.
+      if (loopBlock && this.key(record.uri) !== targetKey) continue;
       const identifiers = /[A-Za-z_][A-Za-z0-9_]*/g;
       while ((match = identifiers.exec(record.source)) !== null) {
         if (match[0] !== target.symbol.name) continue;
+        if (loopBlock && (match.index < targetOffset || match.index > loopBlock.close.offset)) continue;
         if (this.key(record.uri) === targetKey && match.index === targetOffset) continue;
         const before = record.source.slice(Math.max(0, match.index - 2), match.index);
         const after = record.source.slice(match.index + match[0].length);
@@ -2197,6 +2261,11 @@ class TemplateWorkspaceIndex {
         await addLocation(record, match.index, match[0].length);
       }
     }
+    if (options.nested && isLoopVariable(target.symbol)) {
+      for (const argument of this.nestedArguments(target.record, target.symbol)) {
+        await addLocation(argument.record, argument.offset, argument.length);
+      }
+    }
 
     return results;
   }
@@ -2205,7 +2274,7 @@ class TemplateWorkspaceIndex {
   declaredElsewhere(record) {
     const included = this.namespaceDeclarations(record, true).filter(({ symbol, record: source }) =>
       (source !== record || symbol.kind === 'namespace')
-      && !/^[<[]#(?:list|items)\b/.test(symbol.declaration || ''));
+      && !isLoopVariable(symbol));
     const names = (kind) => included.filter(({ symbol }) => symbol.kind === kind).map(({ symbol }) => symbol.name);
     return { variables: names('variable'), functions: names('function'), namespaces: names('namespace') };
   }
@@ -2653,7 +2722,7 @@ function activate(context) {
       provideHover: (document, position) => index.hover(document, position)
     }),
     vscode.languages.registerReferenceProvider({ language: 'freemarker' }, {
-      provideReferences: (document, position) => index.references(document, position)
+      provideReferences: (document, position) => index.references(document, position, { nested: true })
     }),
     vscode.languages.registerRenameProvider({ language: 'freemarker' }, {
       prepareRename: (document, position) => index.prepareRename(document, position),
@@ -2782,7 +2851,12 @@ function activate(context) {
           wrapLongLines: false
         }).split(/\r?\n/);
         const edits = [];
-        const last = range.end.character === 0 && range.end.line > range.start.line ? range.end.line - 1 : range.end.line;
+        // A range that ends at the start of a line leaves that line out, unless it starts inside a
+        // line: lines pasted there push the rest of that line, such as the indented end tag
+        // before which they are pasted, to the start of the next line.
+        const last = range.end.character === 0 && range.end.line > range.start.line && range.start.character === 0
+          ? range.end.line - 1
+          : range.end.line;
         for (let line = range.start.line; line <= last && line < document.lineCount; line += 1) {
           const current = document.lineAt(line);
           if (lines[line] !== undefined && lines[line] !== current.text) edits.push(vscode.TextEdit.replace(current.range, lines[line]));

@@ -25,7 +25,7 @@
     ["'", "'"]
   ],
   "indentationRules": {
-    "increaseIndentPattern": "^(?!.*[<\\[]/#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep)\\s*[>\\]]).*[<\\[]#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep)\\b.*[>\\]]\\s*$",
-    "decreaseIndentPattern": "^\\s*[<\\[]/#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep|recover)\\s*[>\\]]"
+    "increaseIndentPattern": "^(?!.*[<\\[]/#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep|visit|recurse)\\s*[>\\]]).*[<\\[]#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep|visit|recurse)\\b.*[>\\]]\\s*$|^\\s*[<\\[]#(else|elseif|case|default|recover)\\b.*[>\\]]\\s*$|^\\s*[<\\[]#(assign|local|global)\\s+[\\w.]+\\s*[>\\]]\\s*$|^(?!.*[<\\[]/@).*[<\\[]@[\\w.]+(\\s[^<>\\[\\]]*)?(?<!/)[>\\]]\\s*$|<(?!(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\\b)(?<element>[A-Za-z][-\\w.:]*)(?=[\\s>])[^<>]*(?<!/)>(?!.*</\\k<element>\\s*>)",
+    "decreaseIndentPattern": "^\\s*([<\\[]/#(if|list|foreach|switch|macro|function|attempt|compress|noparse|outputformat|autoesc|noautoesc|escape|transform|items|sep|visit|recurse|assign|local|global)\\s*[>\\]]|[<\\[]#(else|elseif|case|default|recover)\\b|[<\\[]/@[\\w.]*\\s*[>\\]]|</[A-Za-z][-\\w.:]*\\s*>)"
   }
 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.18 - 2026-12-02
+
+Added
+
+- The loop variables of a macro call, as in `<@repeat count=4 ; c, halfc, last>`, are known in its nested content up to `</@repeat>` or `</@>`: no more warnings about undeclared names, and completion, hover, Go to Definition, and highlighting for them
+- Find All References on such a loop variable also shows the argument of each `<#nested>` in the macro that gives it its value: `x/2` for `halfc` in `<#nested x, x/2, x==count>`. Rename leaves these arguments alone
+
+Fixed
+
+- `</@>` closes the innermost macro call and is no longer reported as an unclosed macro
+- Pasting lines after the indentation of a line, as before an indented end tag, indents that line again instead of leaving it at the start of the line
+- Moving lines up and down (Alt+Up/Down) and pressing Enter indent like the formatter: HTML elements, `<#else>`, `<#elseif>`, `<#case>`, `<#default>`, `<#recover>`, `<@...>` calls with nested content, and `<#assign name>...</#assign>` are indented
+- References to a loop variable stay inside its loop, and Go to Definition picks the loop variable of the loop around the cursor when several loops use the same name
+- The arguments of `<#nested>` are checked for undeclared names, and parameters used there lead to their declaration
+
 ## 0.1.17 - 2026-11-05
 
 Added

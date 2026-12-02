@@ -4,6 +4,11 @@ const { htmlTags, templateBlocks, validateTemplate } = require('../validator');
 assert.deepStrictEqual(validateTemplate('<#if ready>\n${value}\n</#if>'), []);
 assert.deepStrictEqual(validateTemplate('<#assign captured>text</#assign>'), []);
 assert.deepStrictEqual(validateTemplate('<@panel>text</@panel>'), []);
+// </@> closes the innermost macro call.
+assert.deepStrictEqual(validateTemplate('<@panel><@box ; a>${a}</@></@>'), []);
+assert.deepStrictEqual(validateTemplate('<#if a></@></#if>').map((issue) => issue.message), [
+  'Closing tag </@> does not match the open <#if> block.'
+]);
 assert.deepStrictEqual(validateTemplate('<#-- <#if hidden> -->\ntext'), []);
 
 const unexpectedClose = validateTemplate('</#if>');

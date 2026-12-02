@@ -93,6 +93,29 @@ assert.deepStrictEqual(describe('<#assign p = 1><@m t="x ${p}" /> ${"in ${p}"}')
 ]);
 assert.deepStrictEqual(describe('${r"${p}"}', { variables: ['p'] }), []);
 
+// <@macro ; a, b> declares loop variables for the nested content, up to </@macro> or </@>.
+assert.deepStrictEqual(
+  describe('<@repeat count=4 ; c, halfc, last>${c}. ${halfc}<#if last>!</#if></@repeat>${c}<@m ; a>${a}</@>${a}', { reportUnknown: true }),
+  [
+    'repeat@2:macro',
+    'count@9:parameter',
+    'c@19:variable.local',
+    'halfc@22:variable.local',
+    'last@29:variable.local',
+    'c@36:variable.local',
+    'halfc@42:variable.local',
+    'last@53:variable.local',
+    'repeat@68:macro',
+    'c@77:unknown',
+    'm@81:macro',
+    'a@85:variable.local',
+    'a@89:variable.local',
+    'a@97:unknown'
+  ]
+);
+// The arguments before the semicolon cannot use the loop variables.
+assert.deepStrictEqual(describe('<@m x=a ; a/>', { reportUnknown: true }), ['m@2:macro', 'x@4:parameter', 'a@6:unknown', 'a@10:variable.local']);
+
 console.log('Semantic token tests passed.');
 
 // Unclosed comments, tags, and interpolations are not scanned to the end again for each.

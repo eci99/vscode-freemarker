@@ -194,6 +194,20 @@ assert.strictEqual(parseTemplate('<#-- a  \n   b -->\n<#macro m></#macro>').symb
   assert(Date.now() - start < 2000);
 }
 
+// <@macro ; a, b> declares loop variables.
+{
+  const nested = parseTemplate('<@repeat count=4 ; c, halfc, last>${c}</@repeat><@m;x/>');
+  assert.deepStrictEqual(
+    nested.symbols.map((symbol) => [symbol.name, symbol.offset, symbolType(symbol), symbol.declaration]),
+    [
+      ['c', 19, 'loop variable', '<@repeat count=4 ; c, halfc, last>'],
+      ['halfc', 22, 'loop variable', '<@repeat count=4 ; c, halfc, last>'],
+      ['last', 29, 'loop variable', '<@repeat count=4 ; c, halfc, last>'],
+      ['x', 52, 'loop variable', '<@m;x/>']
+    ]
+  );
+}
+
 // The loop variable of <#list> is the first "as name" before the >.
 assert.deepStrictEqual(
   parseTemplate('<#list xs as x><#list ys><#items as y>${y}</#items></#list></#list> <#list zs>as z</#list>').symbols.map((symbol) => symbol.name),

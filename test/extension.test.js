@@ -741,6 +741,13 @@ async function run() {
     pasted, new Range(new Position(1, 0), new Position(3, 0)), { insertSpaces: true, tabSize: 2 }
   );
   assert.deepStrictEqual(rangeEdits.map((edit) => [edit.range.start.line, edit.newText]), [[1, '  <div>'], [2, '    <p>Ready</p></div>']]);
+  // Lines pasted after the indentation of a line push its text to the next line, which is
+  // indented again
+  const pastedBefore = new Document(mainUri, '<#list xs as x>\n  <#if ready>\n    <p>x</p>\n      <p>y</p>\n</#if>\n</#list>');
+  const beforeEdits = providers.rangeFormatting.provideDocumentRangeFormattingEdits(
+    pastedBefore, new Range(new Position(3, 2), new Position(4, 0)), { insertSpaces: true, tabSize: 2 }
+  );
+  assert.deepStrictEqual(beforeEdits.map((edit) => [edit.range.start.line, edit.newText]), [[3, '    <p>y</p>'], [4, '  </#if>']]);
 
   const memberOffset = mainText.indexOf('cards.render') + 'cards.'.length;
   const memberDefinition = await providers.definition.provideDefinition(document, positionAt(mainText, memberOffset));
@@ -1099,6 +1106,63 @@ async function run() {
     memberDocument, memberDocument.positionAt(memberDocument.getText().indexOf('color. />') + 'color.'.length)
   );
   assert.deepStrictEqual(memberCompletions.map((item) => item.label), ['red', 'technicalName']);
+
+  // The loop variables of <@macro ; a, b> are known in its nested content, up to </@macro> or </@>
+  const loopCallText = '<@repeat count=4 ; c, halfc>\n  ${c} ${halfc}\n</@repeat>\n<@box ; c>${c}</@>\n${';
+  const loopCallDocument = new Document(mainUri, loopCallText);
+  // Definitions are located in the document as it is opened.
+  const savedMainText = files.get(mainUri.fsPath);
+  files.set(mainUri.fsPath, loopCallText);
+  const nestedLoopDefinition = await providers.definition.provideDefinition(loopCallDocument, loopCallDocument.positionAt(loopCallText.indexOf('halfc}')));
+  assert.strictEqual(nestedLoopDefinition.range.start.character, '<@repeat count=4 ; c, '.length);
+  const innerDefinition = await providers.definition.provideDefinition(loopCallDocument, loopCallDocument.positionAt(loopCallText.indexOf('c}</@>')));
+  assert.deepStrictEqual([innerDefinition.range.start.line, innerDefinition.range.start.character], [3, '<@box ; '.length]);
+  files.set(mainUri.fsPath, savedMainText);
+  // Every definition in a macro with loop variables is a valid range; the parameters of the
+  // macro, also in the arguments of <#nested>, lead to their declaration.
+  {
+    const sampleText = [
+      '<#macro repeat count>',
+      '  <#list 1..count as x>',
+      '    <#nested x, x/2, x==count>',
+      '  </#list>',
+      '</#macro>',
+      '<@repeat count=4 ; c, halfc, last>',
+      '  ${c}. ${halfc}<#if last> Last!</#if>',
+      '</@repeat>',
+      '<@repeat count=2 ; c>${c}</@repeat>'
+    ].join('\n');
+    files.set(mainUri.fsPath, sampleText);
+    const sampleDocument = new Document(mainUri, sampleText);
+    for (let offset = 0; offset < sampleText.length; offset += 1) {
+      const found = await providers.definition.provideDefinition(sampleDocument, sampleDocument.positionAt(offset));
+      for (const { range: { start, end } } of [].concat(found || [])) {
+        assert([start.line, start.character, end.line, end.character].every(Number.isInteger), `${offset}`);
+        assert(start.line < end.line || (start.line === end.line && start.character <= end.character), `${offset}`);
+      }
+    }
+    const countDefinition = await providers.definition.provideDefinition(
+      sampleDocument, sampleDocument.positionAt(sampleText.indexOf('==count') + 3));
+    assert.deepStrictEqual([countDefinition.range.start.line, countDefinition.range.start.character], [0, '<#macro repeat '.length]);
+    // References to a loop variable of the call lead to the argument of <#nested> that gives
+    // its value, and stay in the call; renaming leaves the arguments alone.
+    const referencesOf = async (needle, shift = 0) =>
+      (await providers.references.provideReferences(sampleDocument, sampleDocument.positionAt(sampleText.indexOf(needle) + shift), {}))
+        .map(({ range }) => [range.start.line, range.start.character, range.end.character]);
+    assert.deepStrictEqual(await referencesOf('${c}', 2), [[6, 4, 5], [2, 13, 14]]);
+    assert.deepStrictEqual(await referencesOf('halfc,'), [[6, 10, 15], [2, 16, 19]]);
+    assert.deepStrictEqual(await referencesOf('last>'), [[6, 21, 25], [2, 21, 29]]);
+    const renameEdits = await providers.rename.provideRenameEdits(
+      sampleDocument, sampleDocument.positionAt(sampleText.indexOf('halfc,')), 'half');
+    assert.deepStrictEqual(renameEdits.get(mainUri).map(({ range }) => range.start.line).sort(), [5, 6]);
+    files.set(mainUri.fsPath, savedMainText);
+  }
+  const nestedCompletionLabels = async (offset) =>
+    (await providers.completion.provideCompletionItems(loopCallDocument, loopCallDocument.positionAt(offset))).map((item) => item.label);
+  const insideLabels = await nestedCompletionLabels(loopCallText.indexOf('${c}') + 2);
+  assert(insideLabels.includes('c') && insideLabels.includes('halfc'));
+  const afterLabels = await nestedCompletionLabels(loopCallText.length);
+  assert(!afterLabels.includes('c') && !afterLabels.includes('halfc'));
 
   // Values of arguments and expressions of directives offer variables, not argument names
   for (const tail of [

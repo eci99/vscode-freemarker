@@ -279,3 +279,59 @@ for (const unit of ['${', '<#a', '<#if (', '<#--', '<#--${']) {
   assert.strictEqual(formatTemplate(text), text);
   assert(Date.now() - start < 2000, unit);
 }
+
+// The indentation rules of the language configuration, which the editor uses when lines are
+// moved or typed, indent like the formatter: each line by the line before it.
+{
+  const { indentationRules } = require('../language-configuration.json');
+  const increase = new RegExp(indentationRules.increaseIndentPattern);
+  const decrease = new RegExp(indentationRules.decreaseIndentPattern);
+  const formatted = formatTemplate([
+    '<#macro page title>',
+    '<@layout title=title>',
+    '<div class="${title}">',
+    '<p>Text <b>bold</b></p>',
+    '<br>',
+    '<img src="a.png"/>',
+    '<ul>',
+    '<#list items as item>',
+    '<li>${item}</li>',
+    '</#list>',
+    '</ul>',
+    '<#if title?has_content>',
+    '<h1>${title}</h1>',
+    '<#elseif other>',
+    '<h2>${other}</h2>',
+    '<#else>',
+    '<span>',
+    'none',
+    '</span>',
+    '</#if>',
+    '<#switch title>',
+    '<#case "a">',
+    'a',
+    '<#break>',
+    '<#default>',
+    'b',
+    '</#switch>',
+    '<#assign body>',
+    'text',
+    '</#assign>',
+    '<#assign x = 1>',
+    '<#attempt>',
+    'x',
+    '<#recover>',
+    'y',
+    '</#attempt>',
+    '</div>',
+    '</@layout>',
+    '</#macro>'
+  ].join('\n'), { tabSize: 2 }).split('\n');
+  const depth = (line) => /^ */.exec(line)[0].length / 2;
+  for (let index = 1; index < formatted.length; index += 1) {
+    const previous = formatted[index - 1];
+    const line = formatted[index];
+    const expected = depth(previous) + (increase.test(previous) ? 1 : 0) - (decrease.test(line) ? 1 : 0);
+    assert.strictEqual(depth(line), expected, `${previous} -> ${line}`);
+  }
+}
