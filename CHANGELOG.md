@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 - 2026-12-13
+
+Added
+
+- Support for Java objects in the data model. A comment as in IntelliJ IDEA, `<#-- @ftlvariable name="user" type="com.example.User" -->`, gives a variable its class. If the extension Language Support for Java by Red Hat or the Java extension by Oracle is installed, completion offers the properties and methods of the object with parameters and return types, hover and Signature Help show the Javadoc, and Go to Definition opens the Java source. Types are followed through method calls, `<#list>`, `<#assign>`, sequences, and hashes
+- Warnings about Java classes in these comments that cannot be found, and about members that the class of an object does not have. `freemarker.validateJavaMembers` turns them off
+- Variables declared in such a comment are no longer reported as undeclared, also without the Java extension
+- The snippet `ftlvariable` inserts the comment
+- Go to Definition on the name in such a comment leads to the uses of the variable, and Find All References lists them in all templates that the comment applies to
+- A quick fix on names that are reported as undeclared, **Declare "user" with @ftlvariable**, inserts the comment and fills in a class of the project that fits the name
+
 ## 0.1.18 - 2026-12-02
 
 Added

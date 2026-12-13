@@ -13,6 +13,9 @@ const {
 } = require('./directives');
 const { enclosingRanges, selectionRanges } = require('./selection-ranges');
 const { EXPRESSION_DIRECTIVES, expressionRegions, identifiers, semanticTokens } = require('./semantic-tokens');
+const { TemplateTypes } = require('./expression-types');
+const { JavaModel } = require('./java-model');
+const { parseType, typeNames } = require('./java-types');
 const { commentRanges, displayText, isRawStringStart, normalizeTemplate, toSquareBracketTags } = require('./syntax');
 const { analyzeExtraction, checkExpression, checkSelection } = require('./extract-macro');
 const { expressionTest, findTagEnd, isLoopVariable, literalType, parseTemplate, symbolType } = require('./template-index');
@@ -21,6 +24,10 @@ const { wrapWithAbbreviation } = require('./wrap');
 const { stageMovedTemplates } = require('./git-move');
 
 const templatePattern = '**/*.{ftl,ftlh,ftlx}';
+// How long completion, hover, and the like wait for the Java extension, in milliseconds.
+const javaTimeout = 3000;
+// Marks the problems that an @ftlvariable comment solves.
+const undeclaredCode = 'undeclared';
 // For text that has already been rewritten to the default syntax.
 const defaultSyntax = { tagSyntax: 'angleBracket', interpolationSyntax: 'legacy' };
 const htmlVoidElements = new Set([
@@ -287,6 +294,9 @@ class TemplateWorkspaceIndex {
     this.records = new Map();
     this.folders = [];
     this.ready = Promise.resolve();
+    this.java = new JavaModel();
+    this.types = new TemplateTypes(this, this.java);
+    this.modelVariablesOf = new WeakMap();
   }
 
   key(uri) {
@@ -294,6 +304,7 @@ class TemplateWorkspaceIndex {
   }
 
   update(uri, text) {
+    this.modelVariablesOf = new WeakMap();
     this.records.set(this.key(uri), {
       uri,
       // The editor does not count the byte order mark of a file that was read from the disk.
@@ -302,6 +313,7 @@ class TemplateWorkspaceIndex {
   }
 
   remove(uri) {
+    this.modelVariablesOf = new WeakMap();
     this.records.delete(this.key(uri));
   }
 
@@ -944,6 +956,55 @@ class TemplateWorkspaceIndex {
     await editor.insertSnippet(new vscode.SnippetString(snippet), target);
   }
 
+  // Quick fixes for names that are declared nowhere: a comment that gives them a Java type.
+  declareVariableActions(document, diagnostics) {
+    const text = document.getText();
+    const actions = new Map();
+    for (const diagnostic of diagnostics) {
+      if (diagnostic.code !== undeclaredCode) continue;
+      const name = document.getText(diagnostic.range);
+      // A function such as total(1) is not a variable of the data model.
+      if (actions.has(name) || /^\s*\(/.test(text.slice(document.offsetAt(diagnostic.range.end)))) continue;
+      const title = `Declare "${name}" with @ftlvariable`;
+      const action = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
+      action.diagnostics = [diagnostic];
+      action.command = { command: 'freemarker.declareVariable', title, arguments: [document, name] };
+      actions.set(name, action);
+    }
+    return [...actions.values()];
+  }
+
+  // Inserts an @ftlvariable comment for a name, with the classes that fit the name as its type.
+  async declareVariable(document, name) {
+    await this.ready;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document !== document) return;
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, javaTimeout); });
+    const found = await Promise.race([this.java.classesForVariable(name).catch(() => undefined), timeout])
+      || { classes: [], plural: false };
+    clearTimeout(timer);
+
+    const record = this.currentRecord(document);
+    const isListed = new RegExp(`<#list\\s+${name}\\s*(?:\\?|>|as\\s+\\w+\\s*>)`).test(record.source);
+    const { classes } = found;
+    const word = name[0].toUpperCase() + name.slice(1);
+    const type = classes.length > 1 ? `\${1|${classes.join(',')}|}` : `\${1:${classes[0] || word}}`;
+    const comment = this.tagText(record, '<#-- @ftlvariable name="NAME" type="TYPE" -->').replace('NAME', name)
+      .replace('TYPE', () => (isListed || found.plural ? `java.util.List<${type}>` : type));
+
+    // After the last of these comments, or at the start, where only a header may come first.
+    const text = document.getText();
+    const last = record.modelVariables[record.modelVariables.length - 1];
+    const head = /^\s*(?:<#--\s*@implicitly included\b[^]*?-->|\[#--\s*@implicitly included\b[^]*?--\]|<#ftl\b[^>]*>|\[#ftl\b[^\]]*\])/.exec(text);
+    const closing = record.tagSyntax === 'square' ? '--]' : '-->';
+    const end = last ? text.indexOf(closing, last.typeOffset) + closing.length : head ? head[0].length : 0;
+    const snippet = end ? `\n${comment}` : `${comment}\n`;
+    await editor.insertSnippet(new vscode.SnippetString(snippet), document.positionAt(end));
+    // No class has that name: offer those that start like it.
+    if (!classes.length && this.java.state !== 'unknown') await vscode.commands.executeCommand('editor.action.triggerSuggest');
+  }
+
   // Wraps the selection in the tags of an Emmet-like abbreviation, such as div.card>#if or ul>li*.
   // Whole lines get a tag per line; a selection inside a line is wrapped on that line.
   async wrapWithAbbreviation(document, range) {
@@ -1290,17 +1351,380 @@ class TemplateWorkspaceIndex {
       const wrongAliases = this.wrongAliases(record);
       issues.push(...wrongAliases);
       const reportUndeclared = vscode.workspace.getConfiguration('freemarker').get('validateUndeclaredNames', true);
-      for (const token of reportUndeclared ? semanticTokens(source, { ...this.declaredElsewhere(record), reportUnknown: true }) : []) {
-        if (token.type !== 'unknown' || wrongAliases.some((issue) => issue.offset === token.offset)) continue;
-        issues.push({
-          message: `"${source.slice(token.offset, token.offset + token.length)}" is not declared in this template or the ones it includes or imports. It may come from the data model.`,
-          offset: token.offset,
-          length: token.length,
-          severity: 'info'
-        });
-      }
+      // The members of the root of the data model are variables; javaIssues looks them up.
+      const rootDeclared = this.modelVariables(record).some(({ name }) => name === '');
+      if (reportUndeclared && !rootDeclared) issues.push(...this.undeclaredNames(record, wrongAliases));
     }
     return issues;
+  }
+
+  undeclaredNames(record, wrongAliases = this.wrongAliases(record)) {
+    const { source } = record;
+    return semanticTokens(source, { ...this.declaredElsewhere(record), reportUnknown: true })
+      .filter((token) => token.type === 'unknown' && !wrongAliases.some((issue) => issue.offset === token.offset))
+      .map((token) => ({
+        message: `"${source.slice(token.offset, token.offset + token.length)}" is not declared in this template or the ones it includes or imports. It may come from the data model.`,
+        offset: token.offset,
+        length: token.length,
+        severity: 'info',
+        code: undeclaredCode
+      }));
+  }
+
+  // The variables of the data model that apply to a template, from the comments in it, in the
+  // templates it includes, and in the implicitly included templates of its workspace folder.
+  modelVariables(record) {
+    const cached = this.modelVariablesOf.get(record);
+    if (cached) return cached;
+    const folderOf = ({ uri }) => this.folders
+      .map((folder) => folder.uri.fsPath)
+      .filter((folder) => uri.fsPath.startsWith(`${folder}${path.sep}`))
+      .sort((left, right) => right.length - left.length)[0];
+    const sources = this.includedRecords(record);
+    const folder = folderOf(record);
+    for (const source of this.records.values()) {
+      if (source.implicit && !sources.includes(source) && folderOf(source) === folder) sources.push(source);
+    }
+    const templatePath = record.uri.fsPath.split(path.sep).join('/');
+    const variables = sources.flatMap((source) => source.modelVariables
+      .filter(({ file }) => !file || templatePath.endsWith(`/${file.replace(/^\/+/, '')}`))
+      .map((variable) => ({ ...variable, record: source })));
+    this.modelVariablesOf.set(record, variables);
+    return variables;
+  }
+
+  // Asks for something that may need the Java extension. Nothing is asked in templates that
+  // declare no types, and a slow or failing answer is none.
+  async askJava(record, question) {
+    if (!this.modelVariables(record).length) return undefined;
+    this.java.start();
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, javaTimeout); });
+    try {
+      return await Promise.race([question(), timeout]);
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // The problems that only the Java classes show: types that do not exist, and members that their
+  // class does not have. `isCurrent` tells whether the answer is still needed.
+  async javaIssues(record, isCurrent = () => true) {
+    if (!this.modelVariables(record).length) return [];
+    this.java.start();
+    if (!this.java.ready) return [];
+    const issues = [];
+    const { source } = record;
+    const setting = (name) => vscode.workspace.getConfiguration('freemarker').get(name, true);
+
+    if (setting('validateJavaMembers')) {
+      for (const variable of record.modelVariables) {
+        const type = parseType(variable.type, variable.typeOffset);
+        if (!type) {
+          issues.push({
+            message: `"${variable.type}" is not a Java type.`,
+            offset: variable.typeOffset,
+            length: variable.type.length,
+            severity: 'warning'
+          });
+          continue;
+        }
+        for (const { name, start, end } of typeNames(type)) {
+          if (await this.java.templateClass(name, record.uri)) continue;
+          issues.push({ message: `The Java class "${name}" was not found.`, offset: start, length: end - start, severity: 'warning' });
+        }
+      }
+      let checked = 0;
+      for (const region of expressionRegions(source)) {
+        if (region.kind === '#' && !EXPRESSION_DIRECTIVES.has(region.name)) continue;
+        for (const { name, offset, end, member } of identifiers(source, region.start, region.end)) {
+          if (!member) continue;
+          // A large template must not keep the editor from its other work.
+          checked += 1;
+          if (checked % 200 === 0) await new Promise((resolve) => setImmediate(resolve));
+          if (!isCurrent()) return [];
+          const owner = await this.types.ownerAt(record, offset);
+          if (!owner || owner.description.category !== 'bean' || !owner.description.complete) continue;
+          if (this.java.hasMember(owner.description, name)) continue;
+          // A subclass may have the member: the template asks whether it is there.
+          if (/^\s*(?:\(\s*\)\s*)?\?\?/.test(source.slice(end))) continue;
+          issues.push({
+            message: `"${name}" is not a property or method of ${this.java.display(owner.type)} (${owner.description.info.fqn}).`,
+            offset,
+            length: name.length,
+            severity: 'warning'
+          });
+        }
+      }
+    }
+
+    if (setting('validateUndeclaredNames') && !this.hasUnresolvedIncludes(record)
+      && this.modelVariables(record).some(({ name }) => name === '')) {
+      const roots = await this.types.rootDescriptions(record);
+      if (roots.every((root) => root && root.complete)) {
+        issues.push(...this.undeclaredNames(record).filter(({ offset, length }) =>
+          !roots.some((root) => this.java.hasMember(root, source.slice(offset, offset + length)))));
+      }
+    }
+    // An answer from before a change of the Java files may be wrong.
+    return isCurrent() ? issues : [];
+  }
+
+  // The name at an offset, as { name, start, end }.
+  wordAt(source, offset) {
+    let start = offset;
+    let end = offset;
+    while (start > 0 && /[A-Za-z0-9_]/.test(source[start - 1])) start -= 1;
+    while (/[A-Za-z0-9_]/.test(source[end] || '')) end += 1;
+    return /^[A-Za-z_]/.test(source.slice(start, end)) ? { name: source.slice(start, end), start, end } : undefined;
+  }
+
+  // The Java member that is named at an offset, as in user.na|me or user.get|Orders(3).
+  async javaMemberAt(record, offset) {
+    const word = this.wordAt(record.source, offset);
+    if (!word || !/\.\s*$/.test(record.source.slice(0, word.start)) || !this.isFreeMarkerExpression(record.source, word.start, word.start)) return undefined;
+    const owner = await this.types.ownerAt(record, word.start);
+    if (!owner) return undefined;
+    const { description } = owner;
+    const chain = /^\s*\(/.exec(record.source.slice(word.end));
+    const named = description.methods.filter((method) => method.name === word.name);
+    if (!chain && description.properties.has(word.name)) return { word, property: description.properties.get(word.name), description };
+    const opening = chain && word.end + chain[0].length - 1;
+    const count = opening ? this.suppliedArgumentCount(record.source, opening) : undefined;
+    const method = (count !== undefined && this.types.overloads(description, word.name, count)[0]) || named[0];
+    return method && { word, method, description };
+  }
+
+  suppliedArgumentCount(source, opening) {
+    const { suppliedArguments } = this.callArguments(source, opening);
+    return suppliedArguments.length === 1 && !suppliedArguments[0] ? 0 : suppliedArguments.length;
+  }
+
+  // The @ftlvariable comment whose name is at an offset.
+  declaredModelVariableAt(record, offset) {
+    const variable = record.modelVariables.find(({ name, nameOffset }) =>
+      name && offset >= nameOffset && offset <= nameOffset + name.length);
+    return variable && { ...variable, record };
+  }
+
+  // The variable of the data model at an offset, in its comment or where it is used.
+  modelVariableAt(record, offset) {
+    const declared = this.declaredModelVariableAt(record, offset);
+    if (declared) return declared;
+    const word = this.wordAt(record.source, offset);
+    const variable = word && this.modelVariables(record).find(({ name }) => name === word.name);
+    return variable && this.types.modelVariableUses(record, word.name).includes(word.start) ? variable : undefined;
+  }
+
+  // The uses of a variable in every template that its comment applies to.
+  async modelVariableReferences(variable) {
+    const locations = [];
+    for (const record of this.records.values()) {
+      const applied = this.modelVariables(record).find(({ name }) => name === variable.name);
+      if (!applied || applied.nameOffset !== variable.nameOffset || this.key(applied.record.uri) !== this.key(variable.record.uri)) continue;
+      const uses = this.types.modelVariableUses(record, variable.name);
+      if (!uses.length) continue;
+      const document = await vscode.workspace.openTextDocument(record.uri);
+      locations.push(...uses.map((offset) => new vscode.Location(record.uri, new vscode.Range(
+        document.positionAt(offset), document.positionAt(offset + variable.name.length)
+      ))));
+    }
+    return locations;
+  }
+
+  // The class that is named at an offset in the type of an @ftlvariable comment.
+  async commentClassAt(record, offset) {
+    for (const variable of record.modelVariables) {
+      if (offset < variable.typeOffset || offset > variable.typeOffset + variable.type.length) continue;
+      const type = parseType(variable.type, variable.typeOffset);
+      const name = type && typeNames(type).find(({ start, end }) => offset >= start && offset <= end);
+      const info = name && await this.java.templateClass(name.name, record.uri);
+      return info && { ...name, info };
+    }
+    return undefined;
+  }
+
+  javaLocation({ uri, position }) {
+    return new vscode.Location(uri, position);
+  }
+
+  async javaDefinition(record, offset) {
+    const named = await this.commentClassAt(record, offset);
+    if (named) return named.info.position && this.javaLocation(named.info);
+    const member = await this.javaMemberAt(record, offset);
+    return member && this.javaLocation(member.property || member.method);
+  }
+
+  // The comment that declares a variable of the data model, or the member of its root.
+  async modelVariableDefinition(record, offset) {
+    const word = this.wordAt(record.source, offset);
+    if (!word || /[.?]\s*$/.test(record.source.slice(0, word.start)) || !this.isFreeMarkerExpression(record.source, word.start, word.start)) return undefined;
+    const declared = this.modelVariables(record).find(({ name }) => name === word.name);
+    if (declared) return this.definitionLocation(declared.record, { offset: declared.nameOffset, length: declared.name.length });
+    const member = await this.askJava(record, () => this.types.rootMember(record, word.name));
+    return member && this.javaLocation(member);
+  }
+
+  async javaHover(document, record, offset) {
+    const named = await this.commentClassAt(record, offset);
+    const member = named ? undefined : await this.javaMemberAt(record, offset);
+    if (!named && !member) return undefined;
+    const target = named ? named.info : member.property || member.method;
+    const { start, end } = named || member.word;
+    const { signature, documentation } = await this.java.hover(target);
+    const parts = [];
+    if (member && member.property) parts.push(`**property ${member.word.name}**: \`${this.java.display(member.property.type)}\``);
+    if (signature) parts.push(signature);
+    else if (member && member.method) {
+      const { label, returns } = this.java.signature(member.method);
+      parts.push(`\`\`\`java\n${returns} ${label}\n\`\`\``);
+    } else if (named) {
+      parts.push(`\`\`\`java\n${named.info.fqn}\n\`\`\``);
+    }
+    if (documentation) parts.push(documentation);
+    return new vscode.Hover(
+      new vscode.MarkdownString(parts.join('\n\n')),
+      new vscode.Range(document.positionAt(start), document.positionAt(end))
+    );
+  }
+
+  // The members of the object before the dot, or undefined if its type is not known.
+  async javaMemberCompletions(record, offset, typed) {
+    const owner = await this.types.ownerAt(record, offset - typed.length);
+    if (!owner) return undefined;
+    const { properties, methods } = owner.description;
+    // What is already there after the cursor is kept: user.get|() needs no second pair.
+    const called = /^\s*\(/.test(record.source.slice(offset));
+    const item = (name, kind, label, type, source, group) => {
+      const completion = new vscode.CompletionItem({ label: name, detail: label, description: type }, kind);
+      completion.detail = source.owner;
+      completion.filterText = name;
+      completion.sortText = `${group}_${name.toLowerCase()}`;
+      completion.insertText = name;
+      completion.java = { uri: source.uri, position: source.position };
+      if (source.deprecated) completion.tags = [vscode.CompletionItemTag.Deprecated];
+      return completion;
+    };
+    const getters = new Set([...properties.values()].map(({ position, uri }) => `${uri}:${position.line}:${position.character}`));
+    return [
+      ...[...properties.values()].map((property) => item(
+        property.name, vscode.CompletionItemKind.Property, '', this.java.display(property.type), property, '00'
+      )),
+      // A method that returns nothing cannot be used in an expression.
+      ...methods.filter((method) => !this.java.isObjectMember(method.name) && method.type.raw.name !== 'void').map((method) => {
+        const { label, returns } = this.java.signature(method);
+        const isGetter = method.params.length === 0 && getters.has(`${method.uri}:${method.position.line}:${method.position.character}`);
+        const completion = item(
+          method.name, vscode.CompletionItemKind.Method, label.slice(method.name.length), returns, method, isGetter ? '02' : '01'
+        );
+        if (called) return completion;
+        completion.insertText = new vscode.SnippetString(method.params.length ? `${method.name}($0)` : `${method.name}()$0`);
+        if (method.params.length) completion.command = { command: 'editor.action.triggerParameterHints', title: 'Parameter hints' };
+        return completion;
+      })
+    ];
+  }
+
+  // The variables of the data model, except for those a name of the template hides.
+  async modelVariableCompletions(record, hidden) {
+    const seen = new Set(hidden);
+    const items = [];
+    const add = (name, type, detail) => {
+      if (seen.has(name)) return undefined;
+      seen.add(name);
+      const item = new vscode.CompletionItem({ label: name, description: type }, vscode.CompletionItemKind.Variable);
+      item.detail = detail;
+      item.insertText = name;
+      item.filterText = name;
+      item.sortText = `01_0_${name.toLowerCase()}`;
+      items.push(item);
+      return item;
+    };
+    const variables = this.modelVariables(record);
+    for (const variable of variables.filter(({ name }) => name)) {
+      add(variable.name, variable.type.replace(/(?:[a-z_][\w$]*\.)+(?=[A-Za-z_$])/g, ''), `data model, ${path.basename(variable.record.uri.fsPath)}`);
+    }
+    if (variables.some(({ name }) => name === '')) {
+      const roots = await this.askJava(record, () => this.types.rootDescriptions(record)) || [];
+      for (const root of roots.filter(Boolean)) {
+        for (const property of root.properties.values()) {
+          const item = add(property.name, this.java.display(property.type), property.owner);
+          if (item) item.java = { uri: property.uri, position: property.position };
+        }
+      }
+    }
+    return items;
+  }
+
+  // Class names in the type of an @ftlvariable comment, or undefined outside of one.
+  async javaClassCompletions(document, position) {
+    const offset = document.offsetAt(position);
+    const text = document.getText();
+    const start = Math.max(text.lastIndexOf('<#--', offset), text.lastIndexOf('[#--', offset));
+    const comment = start < 0 ? '' : text.slice(start + 4, offset);
+    const typed = /--[>\]]/.test(comment) ? undefined
+      : /@ftlvariable\b(?:\s+[A-Za-z]+\s*=\s*"[^"]*")*\s+type\s*=\s*"(?:[^"]*[^\w.$"])?([\w.$]*)$/.exec(comment);
+    if (!typed) return undefined;
+    this.java.start();
+    const classes = await this.java.searchClasses(typed[1]).catch(() => []);
+    const range = new vscode.Range(document.positionAt(offset - typed[1].length), position);
+    const items = classes.map(({ fqn, name, container, inProject }) => {
+      const item = new vscode.CompletionItem({ label: name, description: container }, vscode.CompletionItemKind.Class);
+      item.insertText = fqn;
+      item.filterText = typed[1].includes('.') ? fqn : name;
+      item.sortText = `${inProject ? 0 : 1}_${name.toLowerCase()}`;
+      item.range = range;
+      return item;
+    });
+    // More classes match as more of the name is typed.
+    return new vscode.CompletionList(items, true);
+  }
+
+  // Adds the Javadoc to a suggestion when it is shown.
+  async resolveCompletion(item) {
+    if (!item.java || item.documentation) return item;
+    try {
+      const { signature, documentation } = await this.java.hover(item.java);
+      item.documentation = new vscode.MarkdownString([signature, documentation].filter(Boolean).join('\n\n'));
+    } catch {
+      // The suggestion is of use without it.
+    }
+    return item;
+  }
+
+  async javaSignatureHelp(record, source) {
+    const opening = this.openCall(source);
+    const name = opening === undefined ? undefined : /([A-Za-z_]\w*)\s*$/.exec(source.slice(0, opening));
+    if (!name) return undefined;
+    const member = await this.types.ownerAt(record, name.index);
+    let methods = member ? member.description.methods : [];
+    if (!member && !/[.?]\s*$/.test(source.slice(0, name.index))) {
+      methods = (await this.types.rootDescriptions(record)).filter(Boolean).flatMap((root) => root.methods);
+    }
+    const overloads = methods.filter((method) => method.name === name[1]).sort((left, right) => left.params.length - right.params.length);
+    if (!overloads.length) return undefined;
+
+    const { argumentIndex } = this.callArguments(source, opening);
+    const help = new vscode.SignatureHelp();
+    help.signatures = await Promise.all(overloads.map(async (method) => {
+      const { label, params, returns } = this.java.signature(method);
+      const { documentation } = await this.java.hover(method).catch(() => ({}));
+      const signature = new vscode.SignatureInformation(`${label}: ${returns}`, documentation && new vscode.MarkdownString(documentation));
+      let start = method.name.length + 1;
+      signature.parameters = params.map((parameter) => {
+        const range = [start, start + parameter.length];
+        start += parameter.length + 2;
+        return new vscode.ParameterInformation(range);
+      });
+      return signature;
+    }));
+    const takes = (method) => method.params.length > argumentIndex || method.params.some(({ varargs }) => varargs)
+      || (argumentIndex === 0 && method.params.length === 0);
+    help.activeSignature = Math.max(0, overloads.findIndex(takes));
+    help.activeParameter = Math.min(argumentIndex, Math.max(0, overloads[help.activeSignature].params.length - 1));
+    return help;
   }
 
   documentLinks(record, document) {
@@ -1598,7 +2022,7 @@ class TemplateWorkspaceIndex {
     const builtinHelp = this.builtinSignatureHelp(record, beforeCursor);
     if (builtinHelp) return builtinHelp;
     const context = this.functionCallContext(record, beforeCursor, true);
-    if (!context) return undefined;
+    if (!context) return this.askJava(record, () => this.javaSignatureHelp(record, beforeCursor));
 
     const { declaration, argumentIndex } = context;
     const parameters = declaration.symbol.parameters || [];
@@ -1876,7 +2300,8 @@ class TemplateWorkspaceIndex {
       && offset >= symbol.offset
       && offset <= symbol.offset + symbol.length
     );
-    if (declaredCallable) {
+    // The name in an @ftlvariable comment leads to its uses, as that of a macro does.
+    if (declaredCallable || this.declaredModelVariableAt(record, offset)) {
       const references = await this.references(document, position);
       return references.length ? references : undefined;
     }
@@ -1891,6 +2316,9 @@ class TemplateWorkspaceIndex {
         if (target) return new vscode.Location(target.uri, new vscode.Position(0, 0));
       }
     }
+
+    const javaDefinition = await this.askJava(record, () => this.javaDefinition(record, offset));
+    if (javaDefinition) return javaDefinition;
 
     const qualified = /\b((?:[A-Za-z_][A-Za-z0-9_]*\.)+)([A-Za-z_][A-Za-z0-9_]*)\b/g;
     let match;
@@ -1942,13 +2370,15 @@ class TemplateWorkspaceIndex {
         return this.definitionLocation(declaration.record, declaration.symbol);
       }
     }
-    return undefined;
+    return this.modelVariableDefinition(record, offset);
   }
 
   async hover(document, position) {
     await this.ready;
     const record = this.currentRecord(document);
     const offset = document.offsetAt(position);
+    const javaHover = await this.askJava(record, () => this.javaHover(document, record, offset));
+    if (javaHover) return javaHover;
     const words = /[A-Za-z_][A-Za-z0-9_]*/g;
     let selectedWord;
     let match;
@@ -2079,9 +2509,24 @@ class TemplateWorkspaceIndex {
         `**Namespace \`${namespaceName}\`**\n\nTemplate: \`${path.basename(namespaceRecord.uri.fsPath)}\`${memberList}`
       ), range);
     }
-    if (!symbol) return undefined;
+    const isVariable = symbol ? symbol.kind === 'variable' : this.isFreeMarkerExpression(record.source, selectedWord.start, offset);
+    // Where a loop variable is declared, it does not exist yet.
+    const typeOffset = symbol && isLoopVariable(symbol) && symbol.offset === selectedWord.start
+      ? findTagEnd(record.source, selectedWord.start) + 1 || selectedWord.start
+      : selectedWord.start;
+    const javaType = isVariable && !/[.?]\s*$/.test(record.source.slice(0, selectedWord.start))
+      ? await this.askJava(record, () => this.types.variableType(record, selectedWord.name, typeOffset))
+      : undefined;
+    const typeText = javaType && `Type: \`${this.java.display(javaType)}\``;
+    if (!symbol) {
+      const declared = this.modelVariables(record).find(({ name }) => name === selectedWord.name);
+      if (!typeText) return undefined;
+      const from = declared ? `\n\nSource: \`${path.basename(declared.record.uri.fsPath)}\`` : '';
+      return new vscode.Hover(new vscode.MarkdownString(`**variable ${selectedWord.name}**\n\n${typeText}${from}`), range);
+    }
 
     const parts = [`**${symbol.kind} ${symbol.name}**`];
+    if (typeText) parts.push(typeText);
     if (symbol.documentation) parts.push(symbol.documentation);
     if (symbol.kind === 'variable') {
       if (typeof symbol.value === 'string') parts.push(`Value: \`${symbol.value.replace(/`/g, '\\`')}\``);
@@ -2198,6 +2643,8 @@ class TemplateWorkspaceIndex {
     }
     const alias = this.aliasAt(this.currentRecord(document), document.offsetAt(position));
     if (alias) return (await this.aliasLocations(alias)).slice(1);
+    const modelVariable = this.modelVariableAt(this.currentRecord(document), document.offsetAt(position));
+    if (modelVariable) return this.modelVariableReferences(modelVariable);
     const target = await this.symbolAt(document, position);
     if (!target) return [];
 
@@ -2276,7 +2723,8 @@ class TemplateWorkspaceIndex {
       (source !== record || symbol.kind === 'namespace')
       && !isLoopVariable(symbol));
     const names = (kind) => included.filter(({ symbol }) => symbol.kind === kind).map(({ symbol }) => symbol.name);
-    return { variables: names('variable'), functions: names('function'), namespaces: names('namespace') };
+    const model = this.modelVariables(record).map(({ name }) => name).filter(Boolean);
+    return { variables: [...names('variable'), ...model], functions: names('function'), namespaces: names('namespace') };
   }
 
   async semanticTokens(document) {
@@ -2506,6 +2954,8 @@ class TemplateWorkspaceIndex {
 
   async completions(document, position, triggerCharacter) {
     await this.ready;
+    const classNames = await this.javaClassCompletions(document, position);
+    if (classNames) return classNames;
     const record = this.completionRecord(document, document.offsetAt(position));
     const offset = document.offsetAt(position);
     const beforeCursor = record.source.slice(0, offset);
@@ -2517,7 +2967,12 @@ class TemplateWorkspaceIndex {
     if (pathTriggerCharacters.includes(triggerCharacter)) return [];
     const builtinStart = builtinNameStart(beforeCursor);
     if (builtinStart >= 0 && this.isFreeMarkerExpression(record.source, builtinStart, offset)) {
-      return this.builtinCompletions(record, this.builtinTargetType(record, beforeCursor.slice(0, builtinStart - 1)));
+      const targetType = this.builtinTargetType(record, beforeCursor.slice(0, builtinStart - 1))
+        || await this.askJava(record, async () => {
+          const type = await this.types.typeBefore(record, builtinStart - 1);
+          return type && (await this.java.describe(type) || {}).category;
+        });
+      return this.builtinCompletions(record, targetType);
     }
     const tagStart = /<(\/?)([#@])([A-Za-z_][A-Za-z0-9_.-]*)?$/.exec(beforeCursor);
     if (tagStart && !tagStart[1] && tagStart[2] === '#') return this.directiveCompletions(record);
@@ -2529,9 +2984,17 @@ class TemplateWorkspaceIndex {
     const macroArguments = macroValue ? undefined : this.macroArgumentCompletions(record, record.source, offset);
     if (macroArguments !== undefined) return macroArguments;
     const namespaceMatch = /((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)?$/.exec(beforeCursor);
+    const member = /\.\s*([A-Za-z_][A-Za-z0-9_]*)?$/.exec(beforeCursor);
+    if (member && this.isFreeMarkerExpression(record.source, member.index, offset)) {
+      const javaMembers = await this.askJava(record, () => this.javaMemberCompletions(record, offset, member[1] || ''));
+      if (javaMembers) return javaMembers;
+    }
     // An argument such as alias.| offers the members of alias, not the arguments.
     const functionArguments = namespaceMatch ? undefined : this.functionArgumentCompletions(record, beforeCursor);
-    if (functionArguments !== undefined) return functionArguments;
+    if (functionArguments !== undefined) {
+      const names = functionArguments.map(({ insertText }) => insertText);
+      return functionArguments.length ? [...functionArguments, ...await this.modelVariableCompletions(record, names)] : functionArguments;
+    }
     const interpolationContext = macroValue || this.isInterpolationContext(record.source, offset)
       || this.isDirectiveExpression(record.source, offset);
     let declarations = [];
@@ -2641,7 +3104,10 @@ class TemplateWorkspaceIndex {
       item.insertText = symbol.name;
       return item;
     });
-    return [...symbolItems, ...snippetItems, ...(namespaceMatch && declarations.length === 0
+    const modelItems = interpolationContext && !member
+      ? await this.modelVariableCompletions(record, declarations.map(({ symbol }) => symbol.name))
+      : [];
+    return [...symbolItems, ...modelItems, ...snippetItems, ...(namespaceMatch && declarations.length === 0
       ? this.usedMemberCompletions(record, namespaceMatch[1], offset, namespaceMatch[2] || '')
       : [])];
   }
@@ -2651,7 +3117,8 @@ class TemplateWorkspaceIndex {
   usedMemberCompletions(record, variablePath, offset, typed = '') {
     const root = variablePath.split('.')[0];
     const known = this.scopeDeclarations(record, offset, this.namespaceDeclarations(record, true))
-      .some(({ symbol }) => symbol.kind === 'variable' && symbol.name === root);
+      .some(({ symbol }) => symbol.kind === 'variable' && symbol.name === root)
+      || this.modelVariables(record).some(({ name }) => name === root);
     if (!known) return [];
     const escaped = variablePath.replace(/\./g, '\\.');
     const members = new Set();
@@ -2683,12 +3150,16 @@ function activate(context) {
       return;
     }
     const publish = (issues) => {
-      const entries = issues.map((issue) => new vscode.Diagnostic(
-        new vscode.Range(document.positionAt(issue.offset), document.positionAt(issue.offset + issue.length)),
-        issue.message,
-        { warning: vscode.DiagnosticSeverity.Warning, info: vscode.DiagnosticSeverity.Information }[issue.severity]
-          ?? vscode.DiagnosticSeverity.Error
-      ));
+      const entries = issues.map((issue) => {
+        const diagnostic = new vscode.Diagnostic(
+          new vscode.Range(document.positionAt(issue.offset), document.positionAt(issue.offset + issue.length)),
+          issue.message,
+          { warning: vscode.DiagnosticSeverity.Warning, info: vscode.DiagnosticSeverity.Information }[issue.severity]
+            ?? vscode.DiagnosticSeverity.Error
+        );
+        if (issue.code) diagnostic.code = issue.code;
+        return diagnostic;
+      });
       if (entries.length) diagnostics.set(document.uri, entries);
       else diagnostics.delete(document.uri);
     };
@@ -2698,14 +3169,24 @@ function activate(context) {
     });
     publish(issues);
     // The checks against other templates have to wait until the workspace is indexed.
-    index.ready.then(() => {
+    index.ready.then(async () => {
       if (document.getText() !== text) return;
-      publish([...issues, ...index.semanticIssues(index.currentRecord(document))]);
+      const { version } = document;
+      const isCurrent = () => document.version === version && !document.isClosed;
+      const record = index.currentRecord(document);
+      const known = [...issues, ...index.semanticIssues(record)];
+      publish(known);
+      // The Java extension answers later, and not at all if there is none.
+      const javaIssues = await index.javaIssues(record, isCurrent).catch(() => []);
+      if (javaIssues.length && isCurrent()) publish([...known, ...javaIssues]);
     });
   };
   const validateOpenDocuments = () => {
     for (const document of vscode.workspace.textDocuments) validateDocument(document);
   };
+  index.java.onChange = validateOpenDocuments;
+  index.java.subscriptions = context.subscriptions;
+  context.subscriptions.push(index.java, vscode.extensions.onDidChange(() => index.java.restart()));
   const updatePathsSetting = () => vscode.workspace.getConfiguration('freemarker').get('updatePathsOnFileMove', 'prompt');
   // The edits for a move, from the moment before it to the moment after it.
   const pendingMoveEdits = new Map();
@@ -2736,7 +3217,8 @@ function activate(context) {
     }, '(', ','),
     vscode.languages.registerCompletionItemProvider({ language: 'freemarker' }, {
       provideCompletionItems: (document, position, _token, context) =>
-        index.completions(document, position, context && context.triggerCharacter)
+        index.completions(document, position, context && context.triggerCharacter),
+      resolveCompletionItem: (item) => index.resolveCompletion(item)
     }, '.', '@', ' ', '?', '#', '=', ...pathTriggerCharacters),
     vscode.languages.registerDocumentLinkProvider({ language: 'freemarker' }, {
       provideDocumentLinks: async (document) => {
@@ -2748,8 +3230,9 @@ function activate(context) {
       provideWorkspaceSymbols: (query) => index.workspaceSymbols(query)
     }),
     vscode.languages.registerCodeActionsProvider({ language: 'freemarker' }, {
-      provideCodeActions: (document, range) => {
-        if (range.isEmpty) return [];
+      provideCodeActions: (document, range, context) => {
+        const declareActions = index.declareVariableActions(document, (context && context.diagnostics) || []);
+        if (range.isEmpty) return declareActions;
         const record = index.currentRecord(document);
         const action = new vscode.CodeAction('Extract to macro', vscode.CodeActionKind.RefactorExtract);
         action.command = { command: 'freemarker.extractMacro', title: 'Extract to macro', arguments: [document, range] };
@@ -2771,9 +3254,10 @@ function activate(context) {
           });
         const wrapAction = new vscode.CodeAction('Wrap with abbreviation…', vscode.CodeActionKind.RefactorRewrite);
         wrapAction.command = { command: 'freemarker.wrapWithAbbreviation', title: wrapAction.title, arguments: [document, range] };
-        return [...expressionActions, action, ...surround, wrapAction];
+        return [...declareActions, ...expressionActions, action, ...surround, wrapAction];
       }
-    }, { providedCodeActionKinds: [vscode.CodeActionKind.RefactorExtract, vscode.CodeActionKind.RefactorRewrite] }),
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix, vscode.CodeActionKind.RefactorExtract, vscode.CodeActionKind.RefactorRewrite] }),
+    vscode.commands.registerCommand('freemarker.declareVariable', (document, name) => index.declareVariable(document, name)),
     vscode.commands.registerCommand('freemarker.surroundWith', (document, range, directive) => {
       const editor = vscode.window.activeTextEditor;
       const target = document ?? (editor && editor.document);
@@ -2865,6 +3349,7 @@ function activate(context) {
       }
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.languageId === 'java' && event.contentChanges.length) index.java.changed();
       if (event.document.languageId === 'freemarker') {
         index.currentRecord(event.document);
         validateDocument(event.document);
@@ -3031,6 +3516,11 @@ function activate(context) {
     validateOpenDocuments();
   });
   context.subscriptions.push(watcher);
+
+  // Changes to Java files that are not made in an editor, such as a checkout.
+  const javaWatcher = vscode.workspace.createFileSystemWatcher('**/*.java');
+  for (const event of ['onDidCreate', 'onDidChange', 'onDidDelete']) javaWatcher[event](() => index.java.changed());
+  context.subscriptions.push(javaWatcher);
 }
 
 function deactivate() {}

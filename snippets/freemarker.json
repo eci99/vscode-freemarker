@@ -71,6 +71,11 @@
     ],
     "description": "FreeMarker comment"
   },
+  "Data model variable": {
+    "prefix": "ftlvariable",
+    "body": "<#-- @ftlvariable name=\"${1:name}\" type=\"${2:com.example.Type}\" -->$0",
+    "description": "Declare the Java type of a variable of the data model"
+  },
   "Include template": {
     "prefix": "include",
     "body": "<#include \"${1:template.ftl}\">$0",

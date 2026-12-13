@@ -144,6 +144,30 @@ assert.deepStrictEqual(escapedBackslash.symbols[0].parameters, [
   { name: 'flag', defaultValue: 'true' }
 ]);
 
+// Variables of the data model, declared in comments as for IntelliJ IDEA.
+for (const [open, close] of [['<#--', '-->'], ['[#--', '--]']]) {
+  const text = [
+    `${open} @implicitly included ${close}`,
+    `${open} @ftlvariable name="user" type="com.example.User" ${close}`,
+    `${open} @ftlvariable type="java.util.List<com.example.Order>" name="orders" file="pages/a.ftl" ${close}`,
+    `${open} @ftlvariable name="" type="com.example.Model" ${close}`,
+    `${open} @ftlvariable name="broken" ${close}`
+  ].join('\n');
+  const declared = parseTemplate(text);
+  assert.strictEqual(declared.implicit, true);
+  assert.deepStrictEqual(declared.modelVariables.map(({ name, type, file }) => [name, type, file]), [
+    ['user', 'com.example.User', undefined],
+    ['orders', 'java.util.List<com.example.Order>', 'pages/a.ftl'],
+    ['', 'com.example.Model', undefined]
+  ]);
+  for (const { name, nameOffset, type, typeOffset } of declared.modelVariables) {
+    assert.strictEqual(text.slice(nameOffset, nameOffset + name.length), name);
+    assert.strictEqual(text.slice(typeOffset, typeOffset + type.length), type);
+  }
+}
+assert.strictEqual(parseTemplate('text <#-- @implicitly included -->').implicit, false);
+assert.deepStrictEqual(parseTemplate('@ftlvariable name="user" type="User"').modelVariables, []);
+
 console.log('Template parser tests passed.');
 // <#assign> with several variables declares each of them
 const multiple = parseTemplate('<#assign a=1 b = "x y" c = {"k": 2, "l": a} d = a + (b == c)>');

@@ -1,5 +1,6 @@
 const assert = require('assert');
 const Module = require('module');
+const { createFakeJava } = require('./fake-java');
 
 const files = new Map([
   ['/virtual/work/pages/main.ftl', [
@@ -181,6 +182,7 @@ const appliedEdits = [];
 const shownWarnings = [];
 let inputName;
 let onDidOpenDocument;
+let onDidChangeExtensions;
 let onDidChangeDocument;
 let onWillRenameFiles;
 const saveAllCalls = [];
@@ -210,9 +212,9 @@ const vscode = {
   Diagnostic,
   DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2 },
   CompletionItemTag: { Deprecated: 1 },
-  CompletionItemKind: { Method: 1, Function: 2, Variable: 5, Module: 8, Property: 9, Keyword: 13, Snippet: 14, File: 16, Folder: 18, Constant: 20 },
+  CompletionItemKind: { Method: 1, Function: 2, Variable: 5, Class: 6, Module: 8, Property: 9, Keyword: 13, Snippet: 14, File: 16, Folder: 18, Constant: 20 },
   FoldingRangeKind: { Comment: 1 },
-  CodeActionKind: { RefactorExtract: 'refactor.extract', RefactorRewrite: 'refactor.rewrite' },
+  CodeActionKind: { QuickFix: 'quickfix', RefactorExtract: 'refactor.extract', RefactorRewrite: 'refactor.rewrite' },
   CodeAction: class {
     constructor(title, kind) {
       this.title = title;
@@ -319,6 +321,12 @@ const vscode = {
       this.kind = kind;
     }
   },
+  CompletionList: class {
+    constructor(items, isIncomplete) {
+      this.items = items;
+      this.isIncomplete = isIncomplete;
+    }
+  },
   SnippetString: class {
     constructor(value) {
       this.value = value;
@@ -327,6 +335,13 @@ const vscode = {
   MarkdownString: class {
     constructor(value) {
       this.value = value;
+    }
+  },
+  extensions: {
+    getExtension: () => undefined,
+    onDidChange: (listener) => {
+      onDidChangeExtensions = listener;
+      return disposable;
     }
   },
   commands: {
@@ -2327,6 +2342,7 @@ async function run() {
   delete settings.updatePathsOnFileMove;
 
   await squareBracketMirror(initialFiles);
+  await javaObjects(subscriptions);
 
   console.log('Extension integration tests passed.');
 }
@@ -2523,6 +2539,231 @@ async function squareBracketMirror(initialFiles) {
   delete settings.interpolationSyntax;
   files.clear();
   for (const [fsPath, text] of initialFiles) files.set(fsPath, text);
+}
+
+// Objects of the data model, whose classes the Java extension knows.
+async function javaObjects(subscriptions) {
+  const java = createFakeJava({ Position, Range, Document });
+  const executeCommand = vscode.commands.executeCommand;
+  const openTextDocument = vscode.workspace.openTextDocument;
+  Object.assign(vscode.SymbolKind, java.SymbolKind);
+  vscode.workspace.openTextDocument = async (target) => (java.files.has(String(target)) ? java.open(target) : openTextDocument(target));
+  const modelPath = '/virtual/work/pages/model.ftl';
+  const declarations = [
+    '<#-- @ftlvariable name="user" type="com.example.User" -->',
+    '<#-- @ftlvariable name="orders" type="java.util.List<com.example.Order>" -->',
+    ''
+  ].join('\n');
+  // The template with the cursor at the |, after the declarations.
+  const cursor = (text, head = declarations) => {
+    const document = new Document(uri(modelPath), head + text.replace('|', ''));
+    files.set(modelPath, document.text);
+    return [document, document.positionAt(head.length + text.indexOf('|'))];
+  };
+  const labels = async (text, head) => {
+    const items = await providers.completion.provideCompletionItems(...cursor(text, head));
+    return items.map(({ label }) => (typeof label === 'string' ? label : `${label.label}${label.detail || ''}: ${label.description}`));
+  };
+  const messages = async (text, head = declarations) => {
+    const document = new Document(uri(modelPath), head + text);
+    onDidOpenDocument(document);
+    for (let turn = 0; turn < 300; turn += 1) await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return (diagnosticEntries.get(modelPath) || []).map(({ message, range }) => [document.getText(range), message]);
+  };
+
+  // Without a Java extension, the variables are known, but not their members.
+  assert.deepStrictEqual(await messages('${user.nmae} ${other}'), [
+    ['other', '"other" is not declared in this template or the ones it includes or imports. It may come from the data model.']
+  ]);
+  assert((await labels('${us|}')).includes('user: User'));
+  assert((await labels('${us|}')).includes('orders: List<Order>'));
+  assert.deepStrictEqual(await labels('${user.name} ${user.|}'), ['name']);
+  const [variableDocument, variablePosition] = cursor('${us|er.name}');
+  const variableDefinition = await providers.definition.provideDefinition(variableDocument, variablePosition);
+  assert.strictEqual(variableDefinition.uri.fsPath, modelPath);
+
+  vscode.commands.executeCommand = (command, ...args) => (command.startsWith('vscode.execute') ? java.executeCommand(command, ...args) : executeCommand(command, ...args));
+  vscode.extensions.getExtension = () => ({ id: 'redhat.java', activate: async () => ({ serverReady: async () => true }) });
+  onDidChangeExtensions();
+  await messages('');
+  await new Promise((resolve) => setTimeout(resolve, 600));
+
+  const members = await labels('${user.|}');
+  assert(members.includes('name: String') && members.includes('getOrders(int limit): List<Order>') && members.includes('id: Long'));
+  assert(!members.some((label) => /^(?:run|hidden|toString)\b/.test(label)));
+  const orderMembers = await labels('${user.recent[0].|}');
+  assert(orderMembers.includes('total: BigDecimal'));
+  for (const text of [
+    '${user.getOrders(3)[0].|}', '${user.getOrders(3)?sort_by("total")?first.|}', '${user.page.first().|}', '${(user.orders)[0].to|}',
+    '<#list orders as order>${order.|}</#list>', '<#list orders><#items as o>${o.|}</#items></#list>',
+    '<#assign first = user.orders[0]>${first.|}', '<#macro m><#local o = orders[0]>${o.|}</#macro>', '<#if orders[0].|', '<@m a=orders[0].|',
+    '<#if orders?filter(o -> o.|)?has_content>', '<#list user.getOrders() as a><#list user.orders as b>${a.|}</#list></#list>'
+  ]) assert.deepStrictEqual(await labels(text), orderMembers, text);
+  const addressMembers = await labels('${user.address.|}');
+  for (const text of ['<#list user.addresses as k, v>${v.|}</#list>', '${user.addresses.home.|}', '${user.addresses["a"].|}', '${user.addresses?values[0].|}', '${orders[0].shipTo.|}']) {
+    assert.deepStrictEqual(await labels(text), addressMembers, text);
+  }
+  // Overloads with different types leave the type open.
+  assert.deepStrictEqual(await labels('${user.find("a").|}'), []);
+  // What the template declares hides the data model, and FreeMarker has no members for a string.
+  for (const text of [
+    '<#macro m user>${user.|}</#macro>', '<#assign user = 1>${user.|}', '<@m ; user>${user.|}</@m>', '${user.name.|}', '<#list orders as user, x>${user.|}</#list>'
+  ]) assert.deepStrictEqual(await labels(text), [], text);
+  const hashUser = await labels('<#assign user = {"own": 1}>${user.|}');
+  assert.deepStrictEqual(hashUser, ['own = 1']);
+  assert.strictEqual((await labels('${user.name?|}'))[0], (await labels('${"a"?|}'))[0]);
+  const typed = (text) => providers.completion.provideCompletionItems(...cursor(text));
+  const sequenceBuiltin = (await typed('${user.orders?|}')).find(({ sortText }) => sortText.startsWith('0_'));
+  assert.strictEqual(sequenceBuiltin.detail, 'sequence built-in');
+  const getOrders = (await typed('${user.|}')).find(({ label, insertText }) => label.label === 'getOrders' && insertText.value === 'getOrders($0)');
+  assert.strictEqual(getOrders.command.command, 'editor.action.triggerParameterHints');
+  assert((await providers.completion.resolveCompletionItem(getOrders)).documentation.value.includes('The Javadoc'));
+
+  // Class names in the comment.
+  const classNames = await providers.completion.provideCompletionItems(...cursor('<#-- @ftlvariable name="x" type="java.util.List<com.example.Us|" -->'));
+  assert.deepStrictEqual(classNames.items.map(({ insertText }) => insertText), ['com.example.User']);
+
+  // Hover, Go to Definition, and Signature Help.
+  const hoverText = async (text) => ((await providers.hover.provideHover(...cursor(text))) || { contents: [{ value: undefined }] }).contents[0].value;
+  assert((await hoverText('${user.na|me}')).startsWith('**property name**: `String`\n\n```java\npublic String getName()'));
+  assert((await hoverText('${user.getOrd|ers(1)}')).includes('getOrders(int limit)'));
+  assert((await hoverText('${us|er}')).includes('Type: `User`'));
+  assert((await hoverText('<#list orders as or|der></#list>')).includes('Type: `Order`'));
+  assert((await hoverText('<#list orders as order>${or|der}</#list>')).includes('Type: `Order`'));
+  const definitionOf = async (text) => {
+    const { uri: target, range } = await providers.definition.provideDefinition(...cursor(text));
+    return `${target.path || target.fsPath}:${(range.start || range).line + 1}`;
+  };
+  assert.strictEqual(await definitionOf('${user.na|me}'), '/virtual/work/src/com/example/User.java:10');
+  assert.strictEqual(await definitionOf('${user.address.ci|ty}'), '/virtual/work/src/com/example/Address.java:3');
+  assert.strictEqual(await definitionOf('${user.i|d}'), '/virtual/work/src/com/example/base/Entity.java:4');
+  assert.strictEqual(await definitionOf('${us|er.name}'), `${modelPath}:1`);
+  assert.strictEqual(await definitionOf('<#-- @ftlvariable name="x" type="com.example.Or|der" -->'), '/virtual/work/src/com/example/Order.java:7');
+  const help = await providers.signatureHelp.provideSignatureHelp(...cursor('${user.getOrders(1|)}'));
+  assert.deepStrictEqual(help.signatures.map(({ label }) => label), ['getOrders(): List<Order>', 'getOrders(int limit): List<Order>']);
+
+  // Problems.
+  const unknownMember = (name, type) => [name, `"${name}" is not a property or method of ${type} (com.example.${type}).`];
+  assert.deepStrictEqual(await messages([
+    '${user.name} ${user.nmae} ${user.toString()} ${user.class} ${user.settings.anything} ${user.maybe??} ${user.missing.any}',
+    '<#list orders as order>${order.total} ${order.secret}</#list> ${user.addresses.any.city} ${user.addresses.any.zip} ${user.name.any}'
+  ].join('\n')), [unknownMember('nmae', 'User'), unknownMember('secret', 'Order'), unknownMember('zip', 'Address')]);
+  assert.deepStrictEqual(await messages('<#-- @ftlvariable name="x" type="java.util.List<com.example.Usr>" -->'), [
+    ['com.example.Usr', 'The Java class "com.example.Usr" was not found.']
+  ]);
+  settings.validateJavaMembers = false;
+  assert.deepStrictEqual(await messages('${user.nmae}'), []);
+  delete settings.validateJavaMembers;
+
+  // <#assign user = user.x> reads the variable of the data model.
+  assert.deepStrictEqual(await labels('<#assign user = user.|>'), members);
+  assert.deepStrictEqual(await labels('<#assign user = user.address>${user.|}'), addressMembers);
+
+  // The name in the comment leads to the uses, and Find All References works on both.
+  const usesText = [
+    '${user.name} ${"a ${user.id}"} ${other.user} user <#if user??></#if><@m user=user.name user />',
+    '<#list orders as user>${user.total}</#list><#list user.orders as o>${o.total}</#list>',
+    '<#macro m user>${user}</#macro>${orders?filter(user -> user.paid)?size}<@m ; user>${user}</@m>',
+    '<#assign user = user.address>${user.city}'
+  ].join('\n');
+  const usesDocument = new Document(uri(modelPath), declarations + usesText);
+  files.set(modelPath, usesDocument.text);
+  onDidOpenDocument(usesDocument);
+  const nameAt = (offset) => usesDocument.positionAt(offset);
+  const commentName = nameAt(declarations.indexOf('"user"') + 2);
+  const lines = (locations) => locations.map(({ uri: target, range }) => {
+    assert.strictEqual(usesDocument.getText(range), 'user');
+    return `${target.fsPath === modelPath ? '' : target.fsPath}${range.start.line - 1}:${range.start.character}`;
+  });
+  const uses = ['1:2', '1:20', '1:55', '1:77', '1:87', '2:50', '4:16'];
+  assert.deepStrictEqual(lines(await providers.definition.provideDefinition(usesDocument, commentName)), uses);
+  assert.deepStrictEqual(lines(await providers.references.provideReferences(usesDocument, commentName, {})), uses);
+  assert.deepStrictEqual(lines(await providers.references.provideReferences(usesDocument, nameAt(declarations.length + 3), {})), uses);
+  // The templates that include the comment use the variable too.
+  const includingPath = '/virtual/work/pages/including.ftl';
+  files.set(includingPath, '<#include "model.ftl">\n\n${user.name}');
+  onDidOpenDocument(new Document(uri(includingPath), files.get(includingPath)));
+  const everywhere = await providers.definition.provideDefinition(usesDocument, commentName);
+  assert.deepStrictEqual(everywhere.map(({ uri: target }) => target.fsPath).filter((target) => target !== modelPath), []);
+  files.set(modelPath, declarations);
+  const declaring = new Document(uri(modelPath), declarations);
+  onDidOpenDocument(declaring);
+  assert.deepStrictEqual((await providers.definition.provideDefinition(declaring, commentName)).map(({ uri: target }) => target.fsPath), [includingPath]);
+  files.delete(includingPath);
+
+  // The quick fix for a name that is declared nowhere.
+  const declare = async (text, name, head = '') => {
+    await messages(text, head);
+    const document = new Document(uri(modelPath), head + text);
+    const reported = diagnosticEntries.get(modelPath).filter(({ range }) => document.getText(range) === name);
+    const { start } = reported[0].range;
+    const [action] = providers.codeActions.provideCodeActions(document, new Range(start, start), { diagnostics: reported });
+    if (!action) return undefined;
+    let result;
+    vscode.window.activeTextEditor = {
+      document,
+      insertSnippet: async (snippet, position) => {
+        const offset = document.offsetAt(position);
+        result = document.text.slice(0, offset) + snippet.value + document.text.slice(offset);
+      }
+    };
+    await registeredCommands[action.command.command](...action.command.arguments);
+    vscode.window.activeTextEditor = undefined;
+    return result;
+  };
+  const comment = (name, type) => `<#-- @ftlvariable name="${name}" type="${type}" -->`;
+  assert.strictEqual(await declare('${user.name}', 'user'), `${comment('user', '${1:com.example.User}')}\n\${user.name}`);
+  assert.strictEqual(await declare('${currentUser.name}', 'currentUser'), `${comment('currentUser', '${1:com.example.User}')}\n\${currentUser.name}`);
+  assert((await declare('<#list orders as o></#list>', 'orders')).startsWith(comment('orders', 'java.util.List<${1:com.example.Order}>')));
+  assert((await declare('${addresses?size}', 'addresses')).startsWith(comment('addresses', 'java.util.List<${1:com.example.Address}>')));
+  assert((await declare('<#list user as o></#list>', 'user')).startsWith(comment('user', 'java.util.List<${1:com.example.User}>')));
+  assert((await declare('<#list user as k, v></#list>', 'user')).startsWith(comment('user', '${1:com.example.User}')));
+  const suggested = executedCommands.length;
+  assert((await declare('${nothing}', 'nothing')).startsWith(comment('nothing', '${1:Nothing}')));
+  assert.deepStrictEqual(executedCommands.slice(suggested), [['editor.action.triggerSuggest']]);
+  assert.strictEqual(await declare('${total(1)}', 'total'), undefined);
+  // It comes after the other declarations, or after the header of the template.
+  assert.strictEqual(
+    await declare('text ${kind}', 'kind', declarations),
+    declarations.replace(/\n$/, `\n${comment('kind', '${1:com.example.Kind}')}\n`) + 'text ${kind}'
+  );
+  assert.strictEqual(await declare('<#ftl strip_text=true>\n${kind}', 'kind'), `<#ftl strip_text=true>\n${comment('kind', '${1:com.example.Kind}')}\n\${kind}`);
+  assert.strictEqual(
+    await declare('[#if kind??][/#if]', 'kind'),
+    '[#-- @ftlvariable name="kind" type="${1:com.example.Kind}" --]\n[#if kind??][/#if]'
+  );
+  // Classes of the same name in several packages are offered as a choice.
+  java.files.set('/virtual/work/src/com/example/other/Kind.java', 'package com.example.other;\n\npublic class Kind {\n}\n');
+  assert((await declare('${kind}', 'kind')).startsWith(comment('kind', '${1|com.example.Kind,com.example.other.Kind|}')));
+  java.files.delete('/virtual/work/src/com/example/other/Kind.java');
+
+  // An empty name stands for the root of the data model.
+  const root = '<#-- @ftlvariable name="" type="com.example.User" -->\n';
+  assert.deepStrictEqual((await messages('${name} ${address.city} ${nmae} ${address.zip} ${getOrders(1)[0].total}', root)).map(([name]) => name), ['zip', 'nmae']);
+  assert((await labels('${na|}', root)).includes('name: String'));
+  assert.deepStrictEqual(await labels('${address.|}', root), addressMembers);
+
+  // Declarations for one template, and for all of them.
+  const implicitUri = uri('/virtual/work/freemarker_implicit.ftl');
+  files.set(implicitUri.fsPath, [
+    '<#-- @implicitly included -->',
+    '<#-- @ftlvariable name="shared" type="com.example.Order" -->',
+    '<#-- @ftlvariable name="here" type="com.example.Order" file="pages/model.ftl" -->',
+    '<#-- @ftlvariable name="elsewhere" type="com.example.Order" file="pages/other.ftl" -->'
+  ].join('\n'));
+  onDidOpenDocument(new Document(implicitUri, files.get(implicitUri.fsPath)));
+  assert.deepStrictEqual((await messages('${shared.total} ${here.total} ${elsewhere.total}', '')).map(([name]) => name), ['elsewhere']);
+  assert.deepStrictEqual(await labels('${shared.|}', ''), orderMembers);
+
+  // Square bracket tags.
+  const square = '[#-- @ftlvariable name="orders" type="java.util.List<com.example.Order>" --]\n';
+  assert.deepStrictEqual(await labels('[#list orders as order]${order.|}[/#list]', square), orderMembers);
+  assert.deepStrictEqual(await labels('[#if orders?filter(o -> o.|)?has_content]', square), orderMembers);
+  files.delete(implicitUri.fsPath);
+  files.delete(modelPath);
+
+  for (const subscription of subscriptions) if (subscription && subscription.dispose) subscription.dispose();
 }
 
 run().catch((error) => {

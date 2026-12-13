@@ -1,5 +1,5 @@
 const {
-  TAG_SCAN, commentRanges, maskComments, maskRawStrings, nextOffsets, normalizeTemplate, repeatedScan
+  TAG_SCAN, commentRanges, displayText, maskComments, maskRawStrings, nextOffsets, normalizeTemplate, repeatedScan
 } = require('./syntax');
 
 // The lines of a paragraph joined with single spaces. A loop rather than a regex such as
@@ -57,6 +57,36 @@ function trailingCommentParagraph(text, comments, declarationEnd) {
   const comment = comments[countBefore(comments, (candidate) => candidate.start < start)];
   if (!comment || comment.start !== start || !comment.singleLine) return undefined;
   return commentParagraph(comment);
+}
+
+// The variables of the data model that comments declare, written as for IntelliJ IDEA:
+// <#-- @ftlvariable name="user" type="com.example.User" -->. An empty name stands for the root
+// of the data model, and `file` limits the declaration to one template.
+function modelVariables(comments) {
+  return comments.flatMap(({ start, content }) => {
+    const declarations = /@ftlvariable\b((?:\s+[A-Za-z]+\s*=\s*"[^"]*")*)/g;
+    const found = [];
+    let match;
+    while ((match = declarations.exec(content)) !== null) {
+      const attributes = {};
+      const attribute = /([A-Za-z]+)\s*=\s*"([^"]*)"/g;
+      const base = start + 4 + match.index + match[0].length - match[1].length;
+      let pair;
+      while ((pair = attribute.exec(match[1])) !== null) {
+        attributes[pair[1]] = { value: displayText(pair[2]), offset: base + pair.index + pair[0].length - 1 - pair[2].length };
+      }
+      const { name, type, file } = attributes;
+      if (!name || !type || !/^(?:[A-Za-z_$][\w$]*)?$/.test(name.value)) continue;
+      found.push({
+        name: name.value,
+        nameOffset: name.offset,
+        type: type.value,
+        typeOffset: type.offset,
+        file: file && file.value
+      });
+    }
+    return found;
+  });
 }
 
 // Whether an offset is in one of the ranges { start, end }.
@@ -544,7 +574,10 @@ function parseTemplate(text, options) {
     tagSyntax: normalized.tagSyntax,
     interpolationSyntax: normalized.interpolationSyntax,
     symbols,
-    directives
+    directives,
+    modelVariables: modelVariables(comments),
+    // Its declarations apply to every template of the workspace folder.
+    implicit: comments.length > 0 && /^\s*@implicitly included\b/.test(comments[0].content) && !text.slice(0, comments[0].start).trim()
   };
 }
 

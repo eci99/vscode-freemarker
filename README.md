@@ -24,7 +24,7 @@ Both tag syntaxes are supported, `<#if x>...</#if>` and `[#if x]...[/#if]`, as w
 - **Directives** after `<#`, with their syntax.
 - **Special variables** after a leading `.`, such as `.now` or `.current_template_name`.
 - **Template paths** in `<#import>` and `<#include>`: the templates and folders of the workspace, relative to the current template and to the configured template roots.
-- **Snippets** for common constructs: `if`, `ife`, `elif`, `else`, `list`, `assign`, `local`, `macro`, `import`, `include`, `interp`, and `ftlcomment`.
+- **Snippets** for common constructs: `if`, `ife`, `elif`, `else`, `list`, `assign`, `local`, `macro`, `import`, `include`, `interp`, `ftlcomment`, and `ftlvariable`.
 
 Completion labels show what is known about a symbol: the value assigned to a variable, or the parameters and defaults of a macro or function.
 
@@ -73,6 +73,10 @@ Reported as information, based on the workspace index:
 
 Templates in diff and merge editors, and files with unresolved merge conflicts, are not checked.
 
+With the Java extension, reported as warnings:
+
+- Java classes in `@ftlvariable` comments that cannot be found, and members that the class of an object does not have, such as `${user.nmae}` (see [Java objects in the data model](#java-objects-in-the-data-model)). `${user.nickname??}` is not reported, since a subclass may have the member.
+
 ### Formatting and editing
 
 - **Format Document** indents nested FreeMarker blocks, paired `<@...>` calls, and HTML elements. End tags line up with their start tags, and the entries of multi-line hashes and sequences are indented like JSON. Lines are never joined, so an element with its start and end tag on one line stays on that line. When a start tag is alone on its line, its end tag gets a line of its own too (`<#if x>⏎text</#if>` becomes `<#if x>⏎    text⏎</#if>`), except where that would change the output: after a FreeMarker end tag with more on its line, and in `<#list>`, `<#macro>`, and `<#assign>` blocks. Other lines are split only if `freemarker.wrapLongLines` is on (see below). Text over several lines is indented by one level below its first line, also when that line opens several elements (`<p>Text <b>bold`), and interpolations over several lines are indented like tags. The lines of a string over several lines are left as they are, since their spaces are part of the value. An HTML element without an end tag, such as `<li>` or `<br>`, does not indent what follows. The content of `<pre>` and `<textarea>` is left alone, and scripts and style sheets keep their own indentation. Regions between `<#-- @formatter:off -->` and `<#-- @formatter:on -->` are left as they are. Pasted lines are indented to fit where they are pasted (`editor.formatOnPaste`, on by default for FreeMarker), and **Format Selection** indents the selected lines the same way, without splitting them or moving the rest of the document.
@@ -112,6 +116,41 @@ ${toolkit.nested.label}
 - Template paths are resolved relative to the current template, then relative to the workspace folders, then relative to the folders in `freemarker.templateRoots`.
 - Names that start with the private prefix (`_` by default) are hidden from completion and navigation outside the template that defines them.
 
+## Java objects in the data model
+
+In a Java project, the extension can offer the properties and methods of the objects in the data model. It asks a Java extension for them, so one of these has to be installed. Nothing is compiled by this extension.
+
+- [Language Support for Java by Red Hat](https://open-vsx.org/extension/redhat/java) (`redhat.java`). It is the one that is asked if both are installed.
+- [Java by Oracle](https://marketplace.visualstudio.com/items?itemName=Oracle.oracle-java) (`Oracle.oracle-java`). It cannot open a library class by its name if the sources of the library are not available, so the members of a variable that is declared with such a class are not known. No warnings are shown for them.
+
+A template does not say which class a variable has, so a comment has to. It is the same one that IntelliJ IDEA uses:
+
+```ftl
+<#-- @ftlvariable name="user" type="com.example.User" -->
+<#-- @ftlvariable name="orders" type="java.util.List<com.example.Order>" -->
+
+${user.address.city}
+<#list orders as order>${order.total}</#list>
+```
+
+- **Quick fix** (light bulb or `Ctrl+.`) on a name that is reported as undeclared: **Declare "user" with @ftlvariable** inserts the comment. If a class of the project fits the name, such as `User` for `user` or `currentUser`, and `List<Order>` for `orders`, it is filled in; several classes of that name are offered as a choice.
+- **Completion** after the dot lists properties (`name` for `getName()`) and methods with their parameters and return types. It follows method calls, sequences, hashes, `<#list>`, `<#assign>`, and built-ins such as `?first` and `?sort_by`. Class names are completed in `type="…"`, and the snippet `ftlvariable` inserts the comment.
+- **Hover** and **Signature Help** show the Javadoc, and **Go to Definition** opens the Java source, also that of a library.
+- **Go to Definition** on a variable leads to its comment, and on the name in the comment to its uses. **Find All References** on either lists the uses in all templates that the comment applies to.
+- **Warnings** for classes that cannot be found and for members that a class does not have. `freemarker.validateJavaMembers` turns them off.
+- Variables that are declared this way are no longer reported as undeclared, also without the Java extension.
+
+Where the comments apply:
+
+- In the template they are in, and in the templates that include it.
+- In every template of the workspace folder, if the file starts with `<#-- @implicitly included -->`, such as IntelliJ's `freemarker_implicit.ftl`.
+- With `file="pages/user.ftlh"`, only in that template.
+- With `name=""`, the type is that of the whole data model, and its properties are variables.
+
+The folder [example](https://github.com/eci99/vscode-freemarker/tree/main/example) has a small Maven project to try this with.
+
+The members are those that FreeMarker shows with its default object wrapper. Strings, numbers, booleans, dates, collections, and maps become FreeMarker values and have no Java members, so use `user.name?length` instead of `user.name.length()`. Getters that Lombok generates are known. Record components are offered as properties, which needs FreeMarker 2.3.33 with `incompatible_improvements` set to at least that version.
+
 ## Square bracket syntax
 
 Everything above works the same in templates that use the square bracket syntax. Completion inserts square bracket tags there, and documentation and messages show them.
@@ -133,6 +172,7 @@ The two are independent: `[#if x]${y}[/#if]` and `<#if x>[=y]</#if>` are both po
 | `freemarker.wrapLongLines` | `false` | Format Document breaks FreeMarker tags that are longer than `freemarker.wrapLineLength` into several lines: before named arguments of a macro call, before `&&` and `||` in conditions, and between the parameters of a macro or function. The parts are indented below the tag. Strings, comments, text, `<pre>` and regions between `@formatter:off` and `@formatter:on` are never split. |
 | `freemarker.wrapLineLength` | `160` | The line length from which a tag is broken, if `freemarker.wrapLongLines` is on. |
 | `freemarker.validateUndeclaredNames` | `true` | Report names that are declared neither in the template nor in the templates it includes or imports, as information. Turn this off if the templates use many names from the data model. |
+| `freemarker.validateJavaMembers` | `true` | Warn about Java classes in `@ftlvariable` comments that cannot be found, and about members that the class of an object does not have. Needs the Java extension. |
 | `freemarker.updatePathsOnFileMove` | `prompt` | `prompt`, `always`, or `never`: whether the `import`/`include` paths are updated when a template or its folder is moved or renamed. |
 | `freemarker.gitMoveFiles` | `true` | Move templates that git tracks in the git index too when they are moved or renamed in VS Code, like `git mv`. |
 | `freemarker.privatePrefix` | `_` | Prefix that marks macros, functions, variables, and namespace aliases as private to their template. |
@@ -141,8 +181,9 @@ The two are independent: `[#if x]${y}[/#if]` and `<#if x>[=y]</#if>` are both po
 
 - Syntax highlighting cannot tell which syntax a template uses, so it colors both. Text such as `[#note]` in an angle bracket template is colored like a tag, but is not treated as one anywhere else.
 - Only `import`/`include` paths written as plain string literals are followed. Paths that are computed at runtime are ignored.
-- Objects and methods that come from the Java data model are not known to the extension, so there is no completion for them, and their names are reported as undeclared (as information, which `freemarker.validateUndeclaredNames` turns off).
-- Types are only inferred from literals, assignments of literals, and loop variables. Everything else gets the full, alphabetical list of built-ins.
+- The classes of the objects in the data model are only known from `@ftlvariable` comments, not from the Java code that fills the model. Other names from the data model are reported as undeclared (as information, which `freemarker.validateUndeclaredNames` turns off). Parameters of macros have no type.
+- Find All References and Rename Symbol do not connect Java code and templates.
+- Other types are only inferred from literals, assignments of literals, and loop variables. Everything else gets the full, alphabetical list of built-ins.
 
 ## Development
 
